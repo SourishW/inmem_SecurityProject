@@ -5,6 +5,8 @@
 """Run one GAPBS-style interleave IPC point."""
 
 import argparse
+import base64
+import gzip
 import json
 from pathlib import Path
 
@@ -75,6 +77,26 @@ VARIANTS = {
         "l3_assoc": 14,
     },
 }
+
+
+class SmallTwoTierMemory(TwoTierMemory):
+    """Reduced-capacity two-tier map for hosts that cannot back 129GiB.
+
+    Channel counts, interleaving granularity, DRAM timings and the shared
+    CxlMemLink are all inherited unchanged, so per-node bandwidth and latency
+    behaviour is identical to ``TwoTierMemory``. Only guest *capacity*
+    shrinks: node0 3GiB low + 5GiB high, node1 8GiB, for a 16GiB guest
+    instead of 129GiB.
+
+    This is a host-accommodation, not a model change. It is valid as long as
+    the workload's resident set fits comfortably -- a GAPBS scale-19 graph is
+    a few hundred MB, so it does. It is NOT valid for capacity-sensitive
+    experiments.
+    """
+
+    _node0_high_size = "5GiB"
+    _node1_start = 0x240000000  # 9GiB: 4GiB + 5GiB node0-high
+    _node1_size = "8GiB"
 
 
 class Step16MESIThreeLevelCacheHierarchy(MESIThreeLevelCacheHierarchy):
@@ -155,6 +177,66 @@ parser.add_argument(
     choices=["o3", "timing"],
     default="o3",
     help="Detailed ROI CPU. Final Step 16 numbers should use o3. Default: o3.",
+)
+parser.add_argument(
+    "--fastforward-cpu",
+    choices=["kvm", "atomic", "timing"],
+    default="kvm",
+    help=(
+        "CPU used to boot and fast-forward to the ROI. Final Step 16 numbers "
+        "should use kvm. Use atomic only on hosts without /dev/kvm access; it "
+        "does not change the measured ROI, but boot takes far longer. "
+        "Default: kvm."
+    ),
+)
+parser.add_argument(
+    "--mmap-noreserve",
+    action="store_true",
+    help=(
+        "Pass MAP_NORESERVE when mapping guest physical memory. Needed on "
+        "hosts whose RAM+swap is smaller than the 129GiB guest map, where the "
+        "Linux heuristic overcommit policy otherwise refuses the mapping. "
+        "Does not change simulated behaviour; only host backing."
+    ),
+)
+parser.add_argument(
+    "--prebuilt-benchmark",
+    default="",
+    help=(
+        "Path to a host-built benchmark binary to install into the guest via "
+        "the readfile, skipping the in-guest compile. The compile costs ~1s "
+        "natively but hours under a detailed CPU, so this is effectively "
+        "required for non-KVM runs. Build it statically so it does not depend "
+        "on guest libraries: "
+        "c++ -O3 -std=c++11 -fopenmp -static -o <out> <kernel>.cc && strip <out>"
+    ),
+)
+parser.add_argument(
+    "--small-memory",
+    action="store_true",
+    help=(
+        "Use a 16GiB guest map (node0 8GiB + node1 8GiB) instead of 129GiB, "
+        "keeping channel counts, interleaving and DRAM timings identical so "
+        "bandwidth/latency behaviour is unchanged. For hosts that cannot "
+        "back the full map. Not valid for capacity-sensitive experiments."
+    ),
+)
+parser.add_argument(
+    "--checkpoint-save",
+    default="",
+    help=(
+        "Directory to write a checkpoint to once the guest has booted and "
+        "after_boot.sh has started, then exit without running the benchmark. "
+        "Lets one slow non-KVM boot be amortised across many variant runs."
+    ),
+)
+parser.add_argument(
+    "--checkpoint-restore",
+    default="",
+    help=(
+        "Directory of a checkpoint written by --checkpoint-save. Restores "
+        "post-boot guest state instead of booting again."
+    ),
 )
 parser.add_argument(
     "--max-ticks",
@@ -295,9 +377,16 @@ effective_l3_size = variant.get("l3_size", args.l3_size)
 effective_l3_assoc = variant.get("l3_assoc", args.l3_assoc)
 bench_source = (THIS_DIR / KERNEL_SOURCES[args.gapbs_kernel]).read_text()
 
+FASTFORWARD_CPU_TYPES = {
+    "kvm": CPUTypes.KVM,
+    "atomic": CPUTypes.ATOMIC,
+    "timing": CPUTypes.TIMING,
+}
+fastforward_cpu_type = FASTFORWARD_CPU_TYPES[args.fastforward_cpu]
+
 requires(
     coherence_protocol_required=CoherenceProtocol.MESI_THREE_LEVEL,
-    kvm_required=True,
+    kvm_required=args.fastforward_cpu == "kvm",
 )
 
 cache_hierarchy = Step16MESIThreeLevelCacheHierarchy(
@@ -313,7 +402,8 @@ cache_hierarchy = Step16MESIThreeLevelCacheHierarchy(
     ruby_directory_tbes=args.ruby_directory_tbes,
 )
 
-memory = TwoTierMemory(
+memory_cls = SmallTwoTierMemory if args.small_memory else TwoTierMemory
+memory = memory_cls(
     cxl_flit_size_bytes=args.cxl_flit_size,
     cxl_link_bandwidth=args.cxl_link_bandwidth,
     cxl_base_latency=args.cxl_base_latency,
@@ -325,14 +415,15 @@ memory = TwoTierMemory(
 
 roi_cpu_type = CPUTypes.O3 if args.roi_cpu == "o3" else CPUTypes.TIMING
 processor = SimpleSwitchableProcessor(
-    starting_core_type=CPUTypes.KVM,
+    starting_core_type=fastforward_cpu_type,
     switch_core_type=roi_cpu_type,
     isa=ISA.X86,
     num_cores=args.num_cores,
 )
 
-for proc in processor.start:
-    proc.core.usePerf = False
+if args.fastforward_cpu == "kvm":
+    for proc in processor.start:
+        proc.core.usePerf = False
 
 board = LargeMemoryX86Board(
     clk_freq=f"{args.cpu_mhz}MHz",
@@ -340,6 +431,9 @@ board = LargeMemoryX86Board(
     memory=memory,
     cache_hierarchy=cache_hierarchy,
 )
+
+if args.mmap_noreserve:
+    board.mmap_using_noreserve = True
 
 workload = obtain_resource(
     "x86-ubuntu-24.04-boot-with-systemd", resource_version="5.0.0"
@@ -349,8 +443,22 @@ workload.set_parameter(
     DiskImageResource(local_path=str(NUMACTL_DISK_IMAGE), root_partition="1"),
 )
 
+if args.prebuilt_benchmark:
+    _bin = Path(args.prebuilt_benchmark).read_bytes()
+    _payload = base64.encodebytes(gzip.compress(_bin, 9)).decode().rstrip()
+    PREBUILT_BLOCK = f"""
+base64 -d <<'STEP16_BIN_EOF' | gzip -d > /tmp/gapbs_kernel_roi
+{_payload}
+STEP16_BIN_EOF
+chmod +x /tmp/gapbs_kernel_roi
+echo "prebuilt benchmark installed: $(stat -c %s /tmp/gapbs_kernel_roi) bytes"
+"""
+else:
+    PREBUILT_BLOCK = ""
+
 readfile_contents = f"""#!/bin/bash
 set -eux
+{PREBUILT_BLOCK}
 if [[ -r /proc/sys/kernel/numa_balancing ]]; then
     guest_numa_balancing="$(cat /proc/sys/kernel/numa_balancing)"
     if [[ "$guest_numa_balancing" != "0" ]]; then
@@ -386,6 +494,8 @@ export OMP_NUM_THREADS="{omp_threads}"
 /tmp/guest_gapbs_ipc.sh
 """
 workload.set_parameter("readfile_contents", readfile_contents)
+if args.checkpoint_restore:
+    workload.set_parameter("checkpoint", Path(args.checkpoint_restore))
 board.set_workload(workload)
 
 point_metadata = {
@@ -398,6 +508,8 @@ point_metadata = {
     "numa_policy": "interleave=0,1",
     "cpu_bind": "node0",
     "roi_cpu": args.roi_cpu,
+    "fastforward_cpu": args.fastforward_cpu,
+    "small_memory": args.small_memory,
     "roi_max_insts": args.roi_max_insts,
     "roi_warmup_insts": args.roi_warmup_insts,
     "num_cores": args.num_cores,
@@ -442,10 +554,16 @@ class AfterBootStartedExitHandler(AfterBootExitHandler):
     @overrides(AfterBootExitHandler)
     def _process(self, simulator: "Simulator") -> None:
         print("Second exit: after_boot.sh started; staying on KVM for setup")
+        if args.checkpoint_save:
+            checkpoint_dir = Path(args.checkpoint_save)
+            checkpoint_dir.mkdir(parents=True, exist_ok=True)
+            print(f"Saving post-boot checkpoint to {checkpoint_dir}")
+            simulator.save_checkpoint(checkpoint_dir)
+            print("Checkpoint saved; exiting before the benchmark runs")
 
     @overrides(AfterBootExitHandler)
     def _exit_simulation(self) -> bool:
-        return False
+        return bool(args.checkpoint_save)
 
 
 class SwitchAtRoiExitHandler(ExitHandler, hypercall_num=4):

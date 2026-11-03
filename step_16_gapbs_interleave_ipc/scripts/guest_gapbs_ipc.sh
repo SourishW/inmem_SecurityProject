@@ -12,9 +12,16 @@ set -eux
 : "${OMP_NUM_THREADS:=1}"
 
 echo "=== STEP16 BUILD ==="
-c++ -O3 -std=c++11 -fopenmp \
-  -o /tmp/gapbs_kernel_roi \
-  /tmp/gapbs_kernel_roi.cc
+if [[ -x /tmp/gapbs_kernel_roi ]]; then
+  # A prebuilt binary was installed by the readfile (--prebuilt-benchmark).
+  # Compiling in-guest costs ~1s natively but hours under a detailed CPU,
+  # so skip it when the binary is already present.
+  echo "using prebuilt benchmark binary; in-guest compile skipped"
+else
+  c++ -O3 -std=c++11 -fopenmp \
+    -o /tmp/gapbs_kernel_roi \
+    /tmp/gapbs_kernel_roi.cc
+fi
 
 echo "=== STEP16 NODE ONLINE ==="
 cat /sys/devices/system/node/online
