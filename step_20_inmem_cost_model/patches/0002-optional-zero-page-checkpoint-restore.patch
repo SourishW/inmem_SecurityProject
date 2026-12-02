@@ -1,0 +1,61 @@
+Optional: restore checkpoints without touching all-zero pages (RSS ~17 GB -> ~3 GB).
+Memory contents after restore are identical; no effect on results.
+
+Base: gem5 submodule commit be8d007e0f. Independent of 0001.
+Apply: git -C gem5 apply ../step_20_inmem_cost_model/patches/0002-optional-zero-page-checkpoint-restore.patch
+
+ src/mem/physical.cc | 26 +++++++++++++++++++++++++-
+ 1 file changed, 25 insertions(+), 1 deletion(-)
+
+diff --git a/src/mem/physical.cc b/src/mem/physical.cc
+index ff57a47a47..a5436e165e 100644
+--- a/src/mem/physical.cc
++++ b/src/mem/physical.cc
+@@ -46,6 +46,7 @@
+ 
+ #include <cerrno>
+ #include <climits>
++#include <cstring>
+ #include <cstdio>
+ #include <iostream>
+ #include <string>
+@@ -462,15 +463,38 @@ PhysicalMemory::unserializeStore(CheckpointIn &cp)
+         fatal("Memory range size has changed! Saw %lld, expected %lld\n",
+               range_size, range.size());
+ 
++    // Read through a bounce buffer and skip chunks that are all zero when the
++    // destination already reads as zero. A fresh MAP_ANON|MAP_PRIVATE backing
++    // store reads as zero without allocating memory, so a restore no longer
++    // touches (and makes resident) every page of a mostly-empty guest. The
++    // resulting memory contents are identical to writing every chunk.
++    auto all_zero = [](const uint8_t *p, size_t n) {
++        for (size_t i = 0; i < n; ++i)
++            if (p[i])
++                return false;
++        return true;
++    };
++    std::vector<uint8_t> buf(chunk_size);
+     uint64_t curr_size = 0;
++    uint64_t skipped = 0;
+     uint32_t bytes_read;
+     while (curr_size < range.size()) {
+-        bytes_read = gzread(compressed_mem, pmem, chunk_size);
++        bytes_read = gzread(compressed_mem, buf.data(), chunk_size);
+         if (bytes_read == 0)
+             break;
++        if (all_zero(buf.data(), bytes_read)) {
++            if (!all_zero(pmem, bytes_read))
++                std::memset(pmem, 0, bytes_read);
++            else
++                skipped += bytes_read;
++        } else {
++            std::memcpy(pmem, buf.data(), bytes_read);
++        }
+         curr_size += bytes_read;
+         pmem += bytes_read;
+     }
++    DPRINTF(Checkpoint, "Restored %s: %llu of %llu bytes were zero and "
++            "left untouched\n", filename, skipped, curr_size);
+ 
+     if (gzclose(compressed_mem))
+         fatal("Close failed on physical memory checkpoint file '%s'\n",

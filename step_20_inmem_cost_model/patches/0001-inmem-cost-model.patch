@@ -1,0 +1,1313 @@
+InMem cost model (intermediate report, Next Steps, Limitation 1)
+
+Base: gem5 submodule commit be8d007e0f (jaeyoung-p/gem5_25.1.0.0).
+Apply: git -C gem5 apply ../step_20_inmem_cost_model/patches/0001-inmem-cost-model.patch
+See step_20_inmem_cost_model/README.md.
+
+ src/mem/DRAMInterface.py                    |  40 ++
+ src/mem/MacStoreLink.py                     |  88 +++++
+ src/mem/SConscript                          |   3 +
+ src/mem/dram_interface.cc                   |  47 ++-
+ src/mem/dram_interface.hh                   |  21 +
+ src/mem/mac_store_link.cc                   | 577 ++++++++++++++++++++++++++++
+ src/mem/mac_store_link.hh                   | 216 +++++++++++
+ src/python/gem5/components/memory/tiered.py | 116 +++++-
+ 8 files changed, 1103 insertions(+), 5 deletions(-)
+
+diff --git a/src/mem/DRAMInterface.py b/src/mem/DRAMInterface.py
+index 571ab9aef1..99e640aeb5 100644
+--- a/src/mem/DRAMInterface.py
++++ b/src/mem/DRAMInterface.py
+@@ -130,6 +130,46 @@ class DRAMInterface(MemInterface):
+         Self.tCCD_L, "Same bank group Write to Write delay"
+     )
+ 
++    # InMem ECC-chip model (MODELING_PLAN.md L5/L7, report "Limitation 1").
++    # The ECC chip of every rank holds one MAC per line. On a write it
++    # compares the MAC_old carried by the write with the stored MAC and
++    # swaps in MAC_new. That needs an internal read of the stored MAC, so
++    # every write behaves like a DDR5 masked (read-modify-write) write.
++    # All defaults leave the timing model unchanged.
++    ecc_cas_on_write = Param.Bool(
++        False,
++        "Every write is a compare-and-swap of the line's MAC in the ECC chip",
++    )
++    tCCD_L_WR_CAS = Param.Latency(
++        "0ns",
++        "Same bank group write-to-write delay when writes are "
++        "compare-and-swap (read-modify-write); 0 = keep tCCD_L_WR",
++    )
++    tECC_CAS = Param.Latency(
++        "0ns",
++        "Extra time after the write burst before the compare-and-swap "
++        "commits (delays write recovery and the bank's precharge)",
++    )
++    # The ECC chip derives a one-time pad AES(Kt, Ct, ...) per transaction.
++    # C_t is known ahead, so pads are precomputed into a small buffer; the
++    # cost is AES throughput in the ECC chip, not latency.
++    ecc_pad_interval = Param.Latency(
++        "0ns",
++        "ECC-chip AES initiation interval per 16 B pad block "
++        "(0 = unlimited throughput)",
++    )
++    ecc_pad_depth = Param.Unsigned(
++        4, "Precomputed pad blocks the ECC chip can buffer per rank"
++    )
++    ecc_pad_blocks_per_read = Param.Unsigned(
++        1, "Pad blocks per read burst (one 8 B MAC)"
++    )
++    ecc_pad_blocks_per_write = Param.Unsigned(
++        1,
++        "Pad blocks per write burst (MAC_old and MAC_new share one 16 B "
++        "block; 2 when the metadata exceeds 16 B)",
++    )
++
+     # time taken to complete one refresh cycle (N rows in all banks)
+     tRFC = Param.Latency("Refresh cycle time")
+ 
+diff --git a/src/mem/MacStoreLink.py b/src/mem/MacStoreLink.py
+new file mode 100644
+index 0000000000..8d98153f3e
+--- /dev/null
++++ b/src/mem/MacStoreLink.py
+@@ -0,0 +1,88 @@
++# Copyright (c) 2026
++# SPDX-License-Identifier: BSD-3-Clause
++
++from m5.objects.ClockedObject import ClockedObject
++from m5.params import *
++
++
++class MacStoreLink(ClockedObject):
++    """Host side of InMem on one CXL channel (MODELING_PLAN.md L2/L6/L7).
++
++    Sits between the host cache hierarchy and one CXL channel.
++
++    MAC_old store (enable): reads fill a set-associative MAC cache (the MAC
++    arrives with the data). A write whose MAC_old is not cached first reads
++    the line from the device (report Algorithm 1, cold write) and is held,
++    together with any later request to the same line, until that read
++    returns.
++
++    Host crypto (crypto_enable): a per-channel AES engine and MAC engine.
++    Reads are decrypted (and, if mac_verify_blocking, MAC-checked) before
++    the response goes up; writes are encrypted and get MAC_new before they
++    go down. Each transaction also spends pad blocks AES(Kt, Ct, ...) on the
++    AES engine. Pads are precomputable, so they cost throughput only.
++
++    With both off the object is a pass-through.
++    """
++
++    type = "MacStoreLink"
++    cxx_header = "mem/mac_store_link.hh"
++    cxx_class = "gem5::MacStoreLink"
++
++    mem_side_port = RequestPort("Port toward the CXL link / memory")
++    cpu_side_port = ResponsePort("Port toward the host cache hierarchy")
++
++    visible_range = Param.AddrRange("Guest-visible range served by this link")
++    enable = Param.Bool(False, "Model a finite MAC_old store")
++    line_bytes = Param.Unsigned(64, "Protected line size in bytes")
++    mac_bytes = Param.Unsigned(8, "MAC size per line in bytes")
++    entries = Param.Unsigned(
++        16384, "MACs held by this link's store (0 = nothing cached)"
++    )
++    assoc = Param.Unsigned(16, "Associativity of the MAC store")
++    fetch_bytes = Param.Unsigned(
++        8,
++        "Payload size of the hidden read issued on a write miss "
++        "(line_bytes = read the whole line, as in the report's Algorithm 1)",
++    )
++    request_queue_size = Param.Unsigned(64, "Max queued downstream packets")
++    max_held_lines = Param.Unsigned(
++        64,
++        "Max lines with a MAC fetch or a write encryption in flight "
++        "(bounded write buffer)",
++    )
++
++    # Host-side crypto (InMem). Defaults off.
++    crypto_enable = Param.Bool(False, "Model host-side InMem crypto")
++    aes_latency = Param.Latency(
++        "0ns", "AES latency for one line (decrypt on read, encrypt on write)"
++    )
++    aes_counter_mode = Param.Bool(
++        False,
++        "Counter-mode data encryption: the read keystream is generated "
++        "while the read is in flight, so only engine contention shows",
++    )
++    aes_block_interval = Param.Latency(
++        "0ns",
++        "AES engine initiation interval per 16 B block (0 = unlimited "
++        "throughput)",
++    )
++    mac_latency = Param.Latency(
++        "0ns", "Keyed-hash MAC latency over one line (verify / MAC_new)"
++    )
++    mac_interval = Param.Latency(
++        "0ns", "MAC engine initiation interval per line (0 = unlimited)"
++    )
++    mac_verify_blocking = Param.Bool(
++        True,
++        "A read response waits for its MAC check (False: data is used "
++        "speculatively and checked off the critical path)",
++    )
++    pad_blocks_per_read = Param.Unsigned(
++        1, "Link pad blocks per read (unpad one 8 B MAC)"
++    )
++    pad_blocks_per_write = Param.Unsigned(
++        1,
++        "Link pad blocks per write (MAC_old and MAC_new share one 16 B "
++        "block; 2 when the metadata exceeds 16 B)",
++    )
+diff --git a/src/mem/SConscript b/src/mem/SConscript
+index 300446a024..8e7d1b649a 100644
+--- a/src/mem/SConscript
++++ b/src/mem/SConscript
+@@ -68,7 +68,9 @@ SimObject('SerialLink.py', sim_objects=['SerialLink'])
+ SimObject('CxlMemLink.py', sim_objects=['CxlMemLink'])
+ DebugFlag('CxlMemLink')
+ SimObject('IntegrityMemLink.py', sim_objects=['IntegrityMemLink'])
++SimObject('MacStoreLink.py', sim_objects=['MacStoreLink'])
+ DebugFlag('IntegrityMemLink')
++DebugFlag('MacStoreLink')
+ SimObject('MemDelay.py', sim_objects=['MemDelay', 'SimpleMemDelay'])
+ SimObject('PortTerminator.py', sim_objects=['PortTerminator'])
+ SimObject('ThreadBridge.py', sim_objects=['ThreadBridge'])
+@@ -109,6 +111,7 @@ Source('htm.cc')
+ Source('serial_link.cc')
+ Source('cxl_mem_link.cc')
+ Source('integrity_mem_link.cc')
++Source('mac_store_link.cc')
+ Source('mem_delay.cc')
+ Source('port_terminator.cc')
+ 
+diff --git a/src/mem/dram_interface.cc b/src/mem/dram_interface.cc
+index fca3282f27..dd3268a5a8 100644
+--- a/src/mem/dram_interface.cc
++++ b/src/mem/dram_interface.cc
+@@ -397,6 +397,23 @@ DRAMInterface::doBurstAccess(MemPacket* mem_pkt, Tick next_burst_at,
+     // the command; need to ensure minimum bus delay requirement is met
+     Tick cmd_at = std::max({col_allowed_at, next_burst_at, curTick()});
+ 
++    // InMem: the ECC chip needs a precomputed one-time pad per burst (it
++    // pads the MAC on a read and unpads MAC_old/MAC_new on a write). Pads
++    // come from one AES engine per rank at one block per eccPadInterval,
++    // buffered up to eccPadDepth blocks (GCRA token bucket).
++    const unsigned pad_blocks = mem_pkt->isRead() ? eccPadBlocksPerRead :
++                                                    eccPadBlocksPerWrite;
++    if (eccPadInterval > 0 && pad_blocks > 0) {
++        const Tick need = pad_blocks * eccPadInterval;
++        const Tick burst = Tick(eccPadDepth) * eccPadInterval;
++        const Tick earliest = rank_ref.eccPadTAT + need > burst ?
++                              rank_ref.eccPadTAT + need - burst : 0;
++        if (earliest > cmd_at) {
++            stats.eccPadStallTicks += earliest - cmd_at;
++            cmd_at = earliest;
++        }
++    }
++
+     // verify that we have command bandwidth to issue the burst
+     // if not, shift to next burst window
+     Tick max_sync = clkResyncDelay + (mem_pkt->isRead() ? tRL : tWL);
+@@ -423,11 +440,21 @@ DRAMInterface::doBurstAccess(MemPacket* mem_pkt, Tick next_burst_at,
+     }
+     DPRINTF(DRAM, "Schedule RD/WR burst at tick %d\n", cmd_at);
+ 
++    if (eccPadInterval > 0 && pad_blocks > 0) {
++        rank_ref.eccPadTAT = std::max(rank_ref.eccPadTAT, cmd_at) +
++                             pad_blocks * eccPadInterval;
++    }
++    stats.eccPadBlocks += pad_blocks;
++
+     // update the packet ready time
+     if (mem_pkt->isRead()) {
+         mem_pkt->readyTime = cmd_at + tRL + tBURST;
+     } else {
+-        mem_pkt->readyTime = cmd_at + tWL + tBURST;
++        // InMem: the compare-and-swap commits tECC_CAS after the data
++        // burst (0 unless ecc_cas_on_write).
++        mem_pkt->readyTime = cmd_at + tWL + tBURST + tECC_CAS;
++        if (eccCasOnWrite)
++            stats.eccCasWrites++;
+     }
+ 
+     rank_ref.lastBurstTick = cmd_at;
+@@ -448,9 +475,11 @@ DRAMInterface::doBurstAccess(MemPacket* mem_pkt, Tick next_burst_at,
+                     // Need to also take bus turnaround delays into account
+                     dly_to_rd_cmd = mem_pkt->isRead() ?
+                                     tCCD_L : std::max(tCCD_L, wrToRdDlySameBG);
++                    // (InMem: tCCD_L_WR_eff is the read-modify-write
++                    // spacing when every write is a MAC compare-and-swap)
+                     dly_to_wr_cmd = mem_pkt->isRead() ?
+                                     std::max(tCCD_L, rdToWrDlySameBG) :
+-                                    tCCD_L_WR;
++                                    tCCD_L_WR_eff;
+                 } else {
+                     // tBURST is default requirement for diff BG timing
+                     // Need to also take bus turnaround delays into account
+@@ -641,6 +670,14 @@ DRAMInterface::DRAMInterface(const DRAMInterfaceParams &_p)
+       tWL(_p.tCWL),
+       tBURST_MIN(_p.tBURST_MIN), tBURST_MAX(_p.tBURST_MAX),
+       tCCD_L_WR(_p.tCCD_L_WR), tCCD_L(_p.tCCD_L),
++      eccCasOnWrite(_p.ecc_cas_on_write),
++      tCCD_L_WR_eff(_p.ecc_cas_on_write && _p.tCCD_L_WR_CAS > 0 ?
++                    _p.tCCD_L_WR_CAS : _p.tCCD_L_WR),
++      tECC_CAS(_p.ecc_cas_on_write ? _p.tECC_CAS : 0),
++      eccPadInterval(_p.ecc_pad_interval),
++      eccPadDepth(_p.ecc_pad_depth),
++      eccPadBlocksPerRead(_p.ecc_pad_blocks_per_read),
++      eccPadBlocksPerWrite(_p.ecc_pad_blocks_per_write),
+       tRCD_RD(_p.tRCD), tRCD_WR(_p.tRCD_WR),
+       tRP(_p.tRP), tRAS(_p.tRAS), tWR(_p.tWR), tRTP(_p.tRTP),
+       tRFC(_p.tRFC), tREFI(_p.tREFI), tRRD(_p.tRRD), tRRD_L(_p.tRRD_L),
+@@ -1850,6 +1887,12 @@ DRAMInterface::DRAMStats::DRAMStats(DRAMInterface &_dram)
+              "Number of DRAM read bursts"),
+     ADD_STAT(writeBursts, statistics::units::Count::get(),
+              "Number of DRAM write bursts"),
++    ADD_STAT(eccCasWrites, statistics::units::Count::get(),
++             "InMem: writes done as an ECC-chip MAC compare-and-swap"),
++    ADD_STAT(eccPadBlocks, statistics::units::Count::get(),
++             "InMem: one-time-pad AES blocks consumed by the ECC chip"),
++    ADD_STAT(eccPadStallTicks, statistics::units::Tick::get(),
++             "InMem: burst delay waiting for ECC-chip pad throughput"),
+ 
+     ADD_STAT(perBankRdBursts, statistics::units::Count::get(),
+              "Per bank write bursts"),
+diff --git a/src/mem/dram_interface.hh b/src/mem/dram_interface.hh
+index 108678f757..93192dd8ef 100644
+--- a/src/mem/dram_interface.hh
++++ b/src/mem/dram_interface.hh
+@@ -347,6 +347,12 @@ class DRAMInterface : public MemInterface
+          */
+         Tick lastBurstTick;
+ 
++        /**
++         * InMem ECC-chip pad engine: theoretical arrival time of the next
++         * pad block (GCRA token bucket of depth ecc_pad_depth).
++         */
++        Tick eccPadTAT = 0;
++
+         Rank(const DRAMInterfaceParams &_p, int _rank,
+              DRAMInterface& _dram);
+ 
+@@ -508,6 +514,16 @@ class DRAMInterface : public MemInterface
+     const Tick tBURST_MAX;
+     const Tick tCCD_L_WR;
+     const Tick tCCD_L;
++
++    /** InMem ECC-chip model (see DRAMInterface.py). */
++    const bool eccCasOnWrite;
++    /** Same-BG write-to-write delay actually applied. */
++    const Tick tCCD_L_WR_eff;
++    const Tick tECC_CAS;
++    const Tick eccPadInterval;
++    const unsigned eccPadDepth;
++    const unsigned eccPadBlocksPerRead;
++    const unsigned eccPadBlocksPerWrite;
+     const Tick tRCD_RD;
+     const Tick tRCD_WR;
+     const Tick tRP;
+@@ -593,6 +609,11 @@ class DRAMInterface : public MemInterface
+         statistics::Scalar readBursts;
+         statistics::Scalar writeBursts;
+ 
++        /** InMem ECC-chip model */
++        statistics::Scalar eccCasWrites;
++        statistics::Scalar eccPadBlocks;
++        statistics::Scalar eccPadStallTicks;
++
+         /** DRAM per bank stats */
+         statistics::Vector perBankRdBursts;
+         statistics::Vector perBankWrBursts;
+diff --git a/src/mem/mac_store_link.cc b/src/mem/mac_store_link.cc
+new file mode 100644
+index 0000000000..9d90f9e638
+--- /dev/null
++++ b/src/mem/mac_store_link.cc
+@@ -0,0 +1,577 @@
++/*
++ * Copyright (c) 2026
++ * SPDX-License-Identifier: BSD-3-Clause
++ */
++
++#include "mem/mac_store_link.hh"
++
++#include <algorithm>
++
++#include "base/logging.hh"
++#include "base/trace.hh"
++#include "debug/MacStoreLink.hh"
++
++namespace gem5
++{
++
++MacStoreLink::MemoryPort::MemoryPort(const std::string &name,
++                                     MacStoreLink &_link)
++    : RequestPort(name), link(_link),
++      sendEvent([this] { trySendTiming(); }, name)
++{}
++
++MacStoreLink::CpuPort::CpuPort(const std::string &name, MacStoreLink &_link,
++                               const AddrRange &_range)
++    : ResponsePort(name), link(_link), ranges({_range}),
++      sendEvent([this] { trySendTiming(); }, name)
++{}
++
++MacStoreLink::MacStoreLink(const Params &p)
++    : ClockedObject(p),
++      memSidePort(p.name + ".mem_side_port", *this),
++      cpuSidePort(p.name + ".cpu_side_port", *this, p.visible_range),
++      visibleRange(p.visible_range),
++      enabled(p.enable),
++      lineBytes(p.line_bytes),
++      macBytes(p.mac_bytes),
++      numEntries(p.entries),
++      assoc(std::max<uint64_t>(1, std::min<uint64_t>(p.assoc,
++                                   std::max<uint64_t>(1, p.entries)))),
++      numSets(p.entries == 0 ? 0 : std::max<uint64_t>(1, p.entries /
++                  std::max<uint64_t>(1, std::min<uint64_t>(p.assoc,
++                                                           p.entries)))),
++      fetchBytes(p.fetch_bytes),
++      requestQueueSize(p.request_queue_size),
++      maxHeldLines(p.max_held_lines),
++      cryptoEnabled(p.crypto_enable),
++      aesLatency(p.aes_latency),
++      aesCounterMode(p.aes_counter_mode),
++      aesBlockInterval(p.aes_block_interval),
++      macLatency(p.mac_latency),
++      macInterval(p.mac_interval),
++      macVerifyBlocking(p.mac_verify_blocking),
++      padBlocksPerRead(p.pad_blocks_per_read),
++      padBlocksPerWrite(p.pad_blocks_per_write),
++      dataBlocks(std::max<uint64_t>(1, p.line_bytes / 16)),
++      releaseEvent([this] { processRelease(); }, p.name + ".release"),
++      ADD_STAT(readFills, statistics::units::Count::get(),
++               "MACs inserted by read responses"),
++      ADD_STAT(writeHits, statistics::units::Count::get(),
++               "Writes whose MAC_old was in the store"),
++      ADD_STAT(writeMisses, statistics::units::Count::get(),
++               "Writes whose MAC_old had to be fetched"),
++      ADD_STAT(macFetches, statistics::units::Count::get(),
++               "Hidden MAC-only reads issued"),
++      ADD_STAT(heldBehindFetch, statistics::units::Count::get(),
++               "Requests held behind an in-flight MAC fetch or write "
++               "encryption to their line"),
++      ADD_STAT(fetchStallTicks, statistics::units::Tick::get(),
++               "Total ticks writes waited for MAC_old"),
++      ADD_STAT(evictions, statistics::units::Count::get(),
++               "MACs evicted from the store"),
++      ADD_STAT(rejectedReqs, statistics::units::Count::get(),
++               "Requests refused for lack of queue space"),
++      ADD_STAT(cryptoReads, statistics::units::Count::get(),
++               "Read responses decrypted (and MAC-checked) on the host"),
++      ADD_STAT(cryptoWrites, statistics::units::Count::get(),
++               "Writes encrypted and given MAC_new on the host"),
++      ADD_STAT(readCryptoTicks, statistics::units::Tick::get(),
++               "Total delay added to read responses by host crypto"),
++      ADD_STAT(writeCryptoTicks, statistics::units::Tick::get(),
++               "Total delay added to writes by host crypto"),
++      ADD_STAT(aesBlocks, statistics::units::Count::get(),
++               "16 B AES blocks (data + link pads) on the host engine"),
++      ADD_STAT(aesQueueTicks, statistics::units::Tick::get(),
++               "Total ticks waiting for the host AES engine"),
++      ADD_STAT(macOps, statistics::units::Count::get(),
++               "Line MAC computations (verify + MAC_new) on the host"),
++      ADD_STAT(macQueueTicks, statistics::units::Tick::get(),
++               "Total ticks waiting for the host MAC engine")
++{
++    fatal_if(lineBytes == 0 || (lineBytes & (lineBytes - 1)),
++             "MacStoreLink line_bytes must be a power of two");
++    fatal_if(fetchBytes == 0, "MacStoreLink fetch_bytes must be non-zero");
++    fatal_if(requestQueueSize < 2,
++             "MacStoreLink request_queue_size must be at least 2");
++    fatal_if(maxHeldLines == 0, "MacStoreLink max_held_lines must be > 0");
++    ways.resize(numSets * assoc);
++}
++
++Port &
++MacStoreLink::getPort(const std::string &if_name, PortID idx)
++{
++    if (if_name == "mem_side_port")
++        return memSidePort;
++    if (if_name == "cpu_side_port")
++        return cpuSidePort;
++    return ClockedObject::getPort(if_name, idx);
++}
++
++void
++MacStoreLink::init()
++{
++    fatal_if(!cpuSidePort.isConnected() || !memSidePort.isConnected(),
++             "MacStoreLink requires both ports to be connected");
++    cpuSidePort.sendRangeChange();
++}
++
++// ------------------------------------------------------------ MAC store ---
++
++bool
++MacStoreLink::tracked(PacketPtr pkt) const
++{
++    return (enabled || cryptoEnabled) && (pkt->isRead() || pkt->isWrite()) &&
++           pkt->getSize() != 0 && visibleRange.contains(pkt->getAddr());
++}
++
++// -------------------------------------------------------- host crypto ---
++
++Tick
++MacStoreLink::aesReserve(Tick t, uint64_t blocks)
++{
++    Tick start = t;
++    if (aesBlockInterval > 0) {
++        start = std::max(t, aesFreeAt);
++        aesFreeAt = start + blocks * aesBlockInterval;
++    }
++    aesQueueTicks += start - t;
++    aesBlocks += blocks;
++    return start + aesLatency;
++}
++
++Tick
++MacStoreLink::macReserve(Tick t)
++{
++    Tick start = t;
++    if (macInterval > 0) {
++        start = std::max(t, macFreeAt);
++        macFreeAt = start + macInterval;
++    }
++    macQueueTicks += start - t;
++    ++macOps;
++    return start + macLatency;
++}
++
++Tick
++MacStoreLink::writeReady(Tick t)
++{
++    if (!cryptoEnabled)
++        return t;
++    // Encryption and MAC_new (over the plaintext) run in parallel; the
++    // write's link pad block shares the AES engine.
++    const Tick enc = aesReserve(t, dataBlocks + padBlocksPerWrite);
++    const Tick mac = macReserve(t);
++    ++cryptoWrites;
++    const Tick ready = std::max(enc, mac);
++    writeCryptoTicks += ready - t;
++    return ready;
++}
++
++Tick
++MacStoreLink::readRespReady(Tick t, Tick pad_ready)
++{
++    if (!cryptoEnabled)
++        return t;
++    Tick data_ready;
++    if (aesCounterMode) {
++        // Keystream (data + MAC pad) was reserved when the read went down.
++        data_ready = std::max(t, pad_ready);
++    } else {
++        data_ready = aesReserve(t, dataBlocks + padBlocksPerRead);
++    }
++    // MAC over the plaintext: checked after decryption.
++    const Tick mac_done = macReserve(data_ready);
++    const Tick ready = macVerifyBlocking ? std::max(data_ready, mac_done)
++                                         : data_ready;
++    ++cryptoReads;
++    readCryptoTicks += ready - t;
++    return ready;
++}
++
++uint64_t
++MacStoreLink::setOf(Addr line) const
++{
++    // Channels are interleaved at line granularity, so the low line-index
++    // bits are constant within one link: hash before indexing.
++    uint64_t x = line / lineBytes;
++    x ^= x >> 30; x *= 0xbf58476d1ce4e5b9ULL;
++    x ^= x >> 27; x *= 0x94d049bb133111ebULL;
++    x ^= x >> 31;
++    return x % numSets;
++}
++
++bool
++MacStoreLink::lookup(Addr line, bool touch)
++{
++    if (numSets == 0)
++        return false;
++    Way *set = &ways[setOf(line) * assoc];
++    for (uint64_t w = 0; w < assoc; ++w) {
++        if (set[w].valid && set[w].line == line) {
++            if (touch)
++                set[w].lastUse = ++useClock;
++            return true;
++        }
++    }
++    return false;
++}
++
++void
++MacStoreLink::insert(Addr line)
++{
++    if (numSets == 0 || lookup(line, true))
++        return;
++    Way *set = &ways[setOf(line) * assoc];
++    Way *victim = &set[0];
++    for (uint64_t w = 0; w < assoc; ++w) {
++        if (!set[w].valid) {
++            victim = &set[w];
++            break;
++        }
++        if (set[w].lastUse < victim->lastUse)
++            victim = &set[w];
++    }
++    if (victim->valid)
++        ++evictions;
++    victim->valid = true;
++    victim->line = line;
++    victim->lastUse = ++useClock;
++}
++
++bool
++MacStoreLink::canAccept() const
++{
++    return memSidePort.queued() + 2 <= requestQueueSize &&
++           heldLines.size() < maxHeldLines;
++}
++
++void
++MacStoreLink::issueFetch(Addr line, PacketPtr cause, Tick when)
++{
++    Request::Flags flags;
++    flags.set(Request::NO_ACCESS);
++    // The fetch sits at the line's own address (the MAC lives in that
++    // line's ECC chip), and its response carries an unwritten buffer.
++    // Mark it secure so functional accesses (always non-secure here) never
++    // match it in downstream queues and read that buffer. Nothing on the
++    // node1 path uses the secure bit for timing.
++    flags.set(Request::SECURE);
++    auto req = std::make_shared<Request>(line, fetchBytes, flags,
++                                         cause->req->requestorId());
++    PacketPtr fetch = new Packet(req, MemCmd::ReadReq);
++    fetch->allocate();
++    fetch->qosValue(cause->qosValue());
++    fetch->pushSenderState(new FetchSenderState(line));
++
++    HeldLine &h = heldLines[line];
++    h.fetchPending = true;
++    h.fetchIssued = curTick();
++    ++macFetches;
++    DPRINTF(MacStoreLink, "write miss %#x: MAC fetch issued\n", line);
++    memSidePort.schedTimingReq(fetch, when);
++}
++
++void
++MacStoreLink::fetchDone(PacketPtr pkt, FetchSenderState *state)
++{
++    const Addr line = state->line;
++    delete pkt;
++    insert(line);
++    // Unpadding MAC_old uses one precomputed link pad: engine time only.
++    if (cryptoEnabled)
++        aesReserve(curTick(), padBlocksPerRead);
++
++    auto it = heldLines.find(line);
++    panic_if(it == heldLines.end() || !it->second.fetchPending,
++             "MacStoreLink lost held line %#x", line);
++    fetchStallTicks += curTick() - it->second.fetchIssued;
++    it->second.fetchPending = false;
++    DPRINTF(MacStoreLink, "MAC fetch %#x done, %d held\n", line,
++            it->second.held.size());
++    drainLine(line);
++}
++
++void
++MacStoreLink::holdBehind(Addr line, PacketPtr pkt, Tick ready)
++{
++    HeldLine &h = heldLines[line];
++    h.held.push_back({ready, pkt});
++    if (!h.fetchPending && h.held.size() == 1)
++        scheduleRelease(line, ready);
++}
++
++void
++MacStoreLink::drainLine(Addr line)
++{
++    auto it = heldLines.find(line);
++    if (it == heldLines.end() || it->second.fetchPending)
++        return;
++    auto &held = it->second.held;
++    // Release in arrival order; stop at the first packet still encrypting.
++    while (!held.empty() && held.front().tick <= curTick()) {
++        memSidePort.schedTimingReq(held.front().pkt, curTick());
++        held.pop_front();
++    }
++    if (held.empty()) {
++        heldLines.erase(it);
++        cpuSidePort.retryStalledReq();
++    } else {
++        scheduleRelease(line, held.front().tick);
++    }
++}
++
++void
++MacStoreLink::scheduleRelease(Addr line, Tick when)
++{
++    when = std::max(when, curTick());
++    releaseTimes.emplace(when, line);
++    if (!releaseEvent.scheduled())
++        schedule(releaseEvent, when);
++    else if (releaseEvent.when() > when)
++        reschedule(releaseEvent, when);
++}
++
++void
++MacStoreLink::processRelease()
++{
++    while (!releaseTimes.empty() &&
++           releaseTimes.begin()->first <= curTick()) {
++        const Addr line = releaseTimes.begin()->second;
++        releaseTimes.erase(releaseTimes.begin());
++        drainLine(line);
++    }
++    if (!releaseTimes.empty() && !releaseEvent.scheduled())
++        schedule(releaseEvent, releaseTimes.begin()->first);
++}
++
++bool
++MacStoreLink::functionalHeld(PacketPtr pkt)
++{
++    for (auto &kv : heldLines) {
++        // Newest first, so a functional read sees the latest held write.
++        for (auto d = kv.second.held.rbegin(); d != kv.second.held.rend();
++             ++d) {
++            PacketPtr held = d->pkt;
++            if (pkt->trySatisfyFunctional(held)) {
++                pkt->makeResponse();
++                return true;
++            }
++        }
++    }
++    return false;
++}
++
++// ------------------------------------------------------- memory side ---
++
++void
++MacStoreLink::MemoryPort::schedTimingReq(PacketPtr pkt, Tick when)
++{
++    if (transmitList.empty())
++        link.schedule(sendEvent, std::max(when, curTick()));
++    transmitList.push_back({when, pkt});
++}
++
++void
++MacStoreLink::MemoryPort::trySendTiming()
++{
++    assert(!transmitList.empty());
++    PacketPtr pkt = transmitList.front().pkt;
++    if (sendTimingReq(pkt)) {
++        transmitList.pop_front();
++        if (!transmitList.empty()) {
++            link.schedule(sendEvent,
++                          std::max(transmitList.front().tick, curTick()));
++        }
++        link.cpuSidePort.retryStalledReq();
++    }
++}
++
++bool
++MacStoreLink::MemoryPort::recvTimingResp(PacketPtr pkt)
++{
++    if (auto *st = dynamic_cast<FetchSenderState *>(pkt->senderState)) {
++        pkt->popSenderState();
++        link.fetchDone(pkt, st);
++        delete st;
++        return true;
++    }
++    Tick pad_ready = 0;
++    if (auto *rs = dynamic_cast<ReadCryptoState *>(pkt->senderState)) {
++        pad_ready = rs->padReady;
++        pkt->popSenderState();
++        delete rs;
++    }
++    const Tick arrive = curTick() + pkt->headerDelay + pkt->payloadDelay;
++    pkt->headerDelay = pkt->payloadDelay = 0;
++    Tick ready = arrive;
++    if (link.tracked(pkt) && pkt->isRead()) {
++        if (link.enabled) {
++            ++link.readFills;
++            link.insert(link.lineOf(pkt->getAddr()));
++        }
++        ready = link.readRespReady(arrive, pad_ready);
++    }
++    link.cpuSidePort.schedTimingResp(pkt, ready);
++    return true;
++}
++
++void
++MacStoreLink::MemoryPort::recvReqRetry()
++{
++    if (!transmitList.empty() && !sendEvent.scheduled())
++        trySendTiming();
++}
++
++void
++MacStoreLink::MemoryPort::recvRangeChange()
++{
++    link.cpuSidePort.sendRangeChange();
++}
++
++bool
++MacStoreLink::MemoryPort::trySatisfyFunctional(PacketPtr pkt)
++{
++    for (const auto &d : transmitList) {
++        if (pkt->trySatisfyFunctional(d.pkt)) {
++            pkt->makeResponse();
++            return true;
++        }
++    }
++    return false;
++}
++
++// ---------------------------------------------------------- CPU side ---
++
++void
++MacStoreLink::CpuPort::schedTimingResp(PacketPtr pkt, Tick when)
++{
++    if (transmitList.empty())
++        link.schedule(sendEvent, std::max(when, curTick()));
++    transmitList.push_back({when, pkt});
++}
++
++void
++MacStoreLink::CpuPort::trySendTiming()
++{
++    assert(!transmitList.empty());
++    PacketPtr pkt = transmitList.front().pkt;
++    if (sendTimingResp(pkt)) {
++        transmitList.pop_front();
++        if (!transmitList.empty()) {
++            link.schedule(sendEvent,
++                          std::max(transmitList.front().tick, curTick()));
++        }
++    }
++}
++
++void
++MacStoreLink::CpuPort::retryStalledReq()
++{
++    if (retryReq && link.canAccept()) {
++        retryReq = false;
++        sendRetryReq();
++    }
++}
++
++bool
++MacStoreLink::CpuPort::recvTimingReq(PacketPtr pkt)
++{
++    if (retryReq)
++        return false;
++    if (!link.canAccept()) {
++        retryReq = true;
++        ++link.rejectedReqs;
++        return false;
++    }
++
++    const Tick when = curTick() + pkt->headerDelay + pkt->payloadDelay;
++    pkt->headerDelay = pkt->payloadDelay = 0;
++
++    if (!link.tracked(pkt)) {
++        link.memSidePort.schedTimingReq(pkt, when);
++        return true;
++    }
++
++    const Addr line = link.lineOf(pkt->getAddr());
++
++    // Host crypto: a write leaves after encryption + MAC_new; a
++    // counter-mode read reserves its keystream now, overlapping the access.
++    Tick ready = when;
++    if (pkt->isWrite()) {
++        ready = link.writeReady(when);
++    } else if (link.cryptoEnabled && link.aesCounterMode && pkt->isRead()) {
++        const Tick pad = link.aesReserve(
++            when, link.dataBlocks + link.padBlocksPerRead);
++        pkt->pushSenderState(new ReadCryptoState(pad));
++    }
++
++    auto it = link.heldLines.find(line);
++    if (it != link.heldLines.end()) {
++        // Keep per-line order behind the in-flight fetch / encryption.
++        link.holdBehind(line, pkt, ready);
++        ++link.heldBehindFetch;
++        return true;
++    }
++
++    if (pkt->isWrite() && link.enabled) {
++        if (link.lookup(line, true)) {
++            ++link.writeHits;
++        } else {
++            ++link.writeMisses;
++            link.issueFetch(line, pkt, when);
++            link.holdBehind(line, pkt, ready);
++            return true;
++        }
++    }
++    if (ready > when) {
++        // Encrypting write: hold it here, not in the FIFO, so requests to
++        // other lines are not blocked behind it.
++        link.holdBehind(line, pkt, ready);
++        return true;
++    }
++    link.memSidePort.schedTimingReq(pkt, when);
++    return true;
++}
++
++void
++MacStoreLink::CpuPort::recvRespRetry()
++{
++    trySendTiming();
++}
++
++Tick
++MacStoreLink::CpuPort::recvAtomic(PacketPtr pkt)
++{
++    return link.memSidePort.sendAtomic(pkt);
++}
++
++Tick
++MacStoreLink::CpuPort::recvAtomicBackdoor(PacketPtr pkt,
++                                          MemBackdoorPtr &backdoor)
++{
++    return link.memSidePort.sendAtomicBackdoor(pkt, backdoor);
++}
++
++void
++MacStoreLink::CpuPort::recvFunctional(PacketPtr pkt)
++{
++    if (link.functionalHeld(pkt) ||
++        link.memSidePort.trySatisfyFunctional(pkt))
++        return;
++    link.memSidePort.sendFunctional(pkt);
++}
++
++void
++MacStoreLink::CpuPort::recvMemBackdoorReq(const MemBackdoorReq &req,
++                                          MemBackdoorPtr &backdoor)
++{
++    link.memSidePort.sendMemBackdoorReq(req, backdoor);
++}
++
++AddrRangeList
++MacStoreLink::CpuPort::getAddrRanges() const
++{
++    return ranges;
++}
++
++} // namespace gem5
+diff --git a/src/mem/mac_store_link.hh b/src/mem/mac_store_link.hh
+new file mode 100644
+index 0000000000..5f6ef4b9ac
+--- /dev/null
++++ b/src/mem/mac_store_link.hh
+@@ -0,0 +1,216 @@
++/*
++ * Copyright (c) 2026
++ * SPDX-License-Identifier: BSD-3-Clause
++ */
++
++#ifndef __MEM_MAC_STORE_LINK_HH__
++#define __MEM_MAC_STORE_LINK_HH__
++
++#include <deque>
++#include <map>
++#include <unordered_map>
++#include <vector>
++
++#include "base/addr_range.hh"
++#include "base/types.hh"
++#include "mem/packet.hh"
++#include "mem/port.hh"
++#include "params/MacStoreLink.hh"
++#include "sim/clocked_object.hh"
++#include "sim/eventq.hh"
++#include "sim/stats.hh"
++
++namespace gem5
++{
++
++/**
++ * Host side of InMem on one CXL channel (MODELING_PLAN.md L2/L6/L7).
++ *
++ * MAC_old store (enable): InMem must send MAC_old with every write. Reads
++ * insert the line's MAC; a write that misses issues a hidden read
++ * (Request::NO_ACCESS, at the line's own address, because the MAC lives in
++ * that line's ECC chip) and is held until the read returns.
++ *
++ * Host crypto (crypto_enable): one pipelined AES engine and one MAC engine
++ * per channel. Read responses are delayed by decryption (+ MAC check);
++ * writes are held while they are encrypted and get MAC_new.
++ *
++ * A line with a fetch or an encryption in flight holds every later request
++ * to it, so per-line order is preserved. Requests to other lines are not
++ * blocked. No data is modified.
++ */
++class MacStoreLink : public ClockedObject
++{
++  protected:
++    struct DeferredPacket
++    {
++        Tick tick;
++        PacketPtr pkt;
++    };
++
++    struct FetchSenderState : public Packet::SenderState
++    {
++        Addr line;
++        explicit FetchSenderState(Addr _line) : line(_line) {}
++    };
++
++    /** Tags a forwarded read with its counter-mode keystream ready time. */
++    struct ReadCryptoState : public Packet::SenderState
++    {
++        Tick padReady;
++        explicit ReadCryptoState(Tick t) : padReady(t) {}
++    };
++
++    struct HeldLine
++    {
++        bool fetchPending = false;
++        Tick fetchIssued = 0;
++        /** Packets in arrival order; each may leave at its tick. */
++        std::deque<DeferredPacket> held;
++    };
++
++    struct Way
++    {
++        bool valid = false;
++        Addr line = 0;
++        uint64_t lastUse = 0;
++    };
++
++    class MemoryPort : public RequestPort
++    {
++        MacStoreLink &link;
++        std::deque<DeferredPacket> transmitList;
++        EventFunctionWrapper sendEvent;
++
++      public:
++        MemoryPort(const std::string &name, MacStoreLink &_link);
++        size_t queued() const { return transmitList.size(); }
++        void schedTimingReq(PacketPtr pkt, Tick when);
++        bool trySatisfyFunctional(PacketPtr pkt);
++        void trySendTiming();
++
++      protected:
++        bool recvTimingResp(PacketPtr pkt) override;
++        void recvReqRetry() override;
++        void recvRangeChange() override;
++    };
++
++    class CpuPort : public ResponsePort
++    {
++        MacStoreLink &link;
++        const AddrRangeList ranges;
++        std::deque<DeferredPacket> transmitList;
++        EventFunctionWrapper sendEvent;
++
++      public:
++        bool retryReq = false;
++
++        CpuPort(const std::string &name, MacStoreLink &_link,
++                const AddrRange &_range);
++        void schedTimingResp(PacketPtr pkt, Tick when);
++        void trySendTiming();
++        void retryStalledReq();
++
++      protected:
++        bool recvTimingReq(PacketPtr pkt) override;
++        void recvRespRetry() override;
++        Tick recvAtomic(PacketPtr pkt) override;
++        Tick recvAtomicBackdoor(PacketPtr pkt,
++                                MemBackdoorPtr &backdoor) override;
++        void recvFunctional(PacketPtr pkt) override;
++        void recvMemBackdoorReq(const MemBackdoorReq &req,
++                                MemBackdoorPtr &backdoor) override;
++        AddrRangeList getAddrRanges() const override;
++    };
++
++    MemoryPort memSidePort;
++    CpuPort cpuSidePort;
++
++    const AddrRange visibleRange;
++    const bool enabled;
++    const uint64_t lineBytes;
++    const uint64_t macBytes;
++    const uint64_t numEntries;
++    const uint64_t assoc;
++    const uint64_t numSets;
++    const uint64_t fetchBytes;
++    const uint64_t requestQueueSize;
++    const uint64_t maxHeldLines;
++
++    const bool cryptoEnabled;
++    const Tick aesLatency;
++    const bool aesCounterMode;
++    const Tick aesBlockInterval;
++    const Tick macLatency;
++    const Tick macInterval;
++    const bool macVerifyBlocking;
++    const uint64_t padBlocksPerRead;
++    const uint64_t padBlocksPerWrite;
++    const uint64_t dataBlocks;
++
++    std::vector<Way> ways;
++    uint64_t useClock = 0;
++    std::unordered_map<Addr, HeldLine> heldLines;
++
++    /** Engine reservation state (next tick each engine can start). */
++    Tick aesFreeAt = 0;
++    Tick macFreeAt = 0;
++
++    /** Lines to re-examine at a tick (encryption done). */
++    std::multimap<Tick, Addr> releaseTimes;
++    EventFunctionWrapper releaseEvent;
++
++    bool tracked(PacketPtr pkt) const;
++    Addr lineOf(Addr addr) const { return addr & ~Addr(lineBytes - 1); }
++    uint64_t setOf(Addr line) const;
++    bool lookup(Addr line, bool touch);
++    void insert(Addr line);
++    bool canAccept() const;
++    void issueFetch(Addr line, PacketPtr cause, Tick when);
++    void fetchDone(PacketPtr pkt, FetchSenderState *state);
++    bool functionalHeld(PacketPtr pkt);
++
++    /** Reserve the AES engine at t for blocks; returns t + queue + lat. */
++    Tick aesReserve(Tick t, uint64_t blocks);
++    /** Reserve the MAC engine at t for one line; returns done tick. */
++    Tick macReserve(Tick t);
++    /** Tick a write may leave after encryption and MAC_new. */
++    Tick writeReady(Tick t);
++    /** Tick a read response may go up after decryption (+ verify). */
++    Tick readRespReady(Tick t, Tick pad_ready);
++
++    void holdBehind(Addr line, PacketPtr pkt, Tick ready);
++    void drainLine(Addr line);
++    void scheduleRelease(Addr line, Tick when);
++    void processRelease();
++
++    statistics::Scalar readFills;
++    statistics::Scalar writeHits;
++    statistics::Scalar writeMisses;
++    statistics::Scalar macFetches;
++    statistics::Scalar heldBehindFetch;
++    statistics::Scalar fetchStallTicks;
++    statistics::Scalar evictions;
++    statistics::Scalar rejectedReqs;
++
++    statistics::Scalar cryptoReads;
++    statistics::Scalar cryptoWrites;
++    statistics::Scalar readCryptoTicks;
++    statistics::Scalar writeCryptoTicks;
++    statistics::Scalar aesBlocks;
++    statistics::Scalar aesQueueTicks;
++    statistics::Scalar macOps;
++    statistics::Scalar macQueueTicks;
++
++  public:
++    PARAMS(MacStoreLink);
++    MacStoreLink(const Params &p);
++
++    Port &getPort(const std::string &if_name,
++                  PortID idx = InvalidPortID) override;
++    void init() override;
++};
++
++} // namespace gem5
++
++#endif // __MEM_MAC_STORE_LINK_HH__
+diff --git a/src/python/gem5/components/memory/tiered.py b/src/python/gem5/components/memory/tiered.py
+index 9b6dcf65b0..f52949e121 100644
+--- a/src/python/gem5/components/memory/tiered.py
++++ b/src/python/gem5/components/memory/tiered.py
+@@ -29,6 +29,7 @@
+ from typing import (
+     Dict,
+     List,
++    Optional,
+     Sequence,
+     Tuple,
+ )
+@@ -37,6 +38,7 @@ from m5.objects import (
+     AbstractMemory,
+     CxlMemLink,
+     IntegrityMemLink,
++    MacStoreLink,
+     MemCtrl,
+ )
+ from m5.params import (
+@@ -89,8 +91,55 @@ class TwoTierMemory(AbstractMemorySystem):
+         integrity_mac_enable: bool = False,
+         integrity_mac_line_bytes: int = 64,
+         integrity_mac_bytes_per_line: int = 8,
++        mac_store_enable: bool = False,
++        mac_store_bytes: int = 1 << 20,
++        mac_store_assoc: int = 16,
++        mac_store_mac_bytes: int = 8,
++        mac_store_fetch_bytes: Optional[int] = None,
++        inmem_host_crypto: bool = False,
++        inmem_aes_counter_mode: bool = False,
++        inmem_aes_block_interval: str = "0ns",
++        inmem_mac_latency: str = "0ns",
++        inmem_mac_interval: str = "0ns",
++        inmem_mac_verify_blocking: bool = True,
++        inmem_pad_blocks_per_write: int = 1,
++        inmem_ecc_cas: bool = False,
++        inmem_tccd_l_wr_cas: str = "0ns",
++        inmem_ecc_cas_latency: str = "0ns",
++        inmem_ecc_pad_interval: str = "0ns",
++        inmem_ecc_pad_depth: int = 4,
+     ) -> None:
+         super().__init__()
++        if mac_store_enable and integrity_mac_enable:
++            raise ValueError(
++                "mac_store_enable (InMem MAC_old store) and "
++                "integrity_mac_enable (C+I) are alternative experiments"
++            )
++        self._mac_store_enable = mac_store_enable
++        self._mac_store_bytes = int(mac_store_bytes)
++        self._mac_store_assoc = mac_store_assoc
++        self._mac_store_mac_bytes = mac_store_mac_bytes
++        self._mac_store_fetch_bytes = (
++            mac_store_mac_bytes
++            if mac_store_fetch_bytes is None
++            else mac_store_fetch_bytes
++        )
++        # InMem cost model (report "Limitation 1"): host-side crypto on the
++        # node1 path, and the ECC chip's compare-and-swap and pad AES in the
++        # node1 DRAM. All off by default.
++        if inmem_host_crypto and integrity_mac_enable:
++            raise ValueError(
++                "inmem_host_crypto (InMem) and integrity_mac_enable (C+I) "
++                "are alternative experiments"
++            )
++        self._inmem_host_crypto = inmem_host_crypto
++        self._aes_latency = aes_latency
++        self._inmem_aes_counter_mode = inmem_aes_counter_mode
++        self._inmem_aes_block_interval = inmem_aes_block_interval
++        self._inmem_mac_latency = inmem_mac_latency
++        self._inmem_mac_interval = inmem_mac_interval
++        self._inmem_mac_verify_blocking = inmem_mac_verify_blocking
++        self._inmem_pad_blocks_per_write = inmem_pad_blocks_per_write
+         self._integrity_mac_enable = integrity_mac_enable
+         self._integrity_mac_line_bytes = integrity_mac_line_bytes
+         self._integrity_mac_bytes_per_line = integrity_mac_bytes_per_line
+@@ -117,6 +166,7 @@ class TwoTierMemory(AbstractMemorySystem):
+         object.__setattr__(self, "node0_low_integrity_links", [])
+         object.__setattr__(self, "node0_high_integrity_links", [])
+         object.__setattr__(self, "node1_integrity_links", [])
++        object.__setattr__(self, "node1_mac_store_links", [])
+ 
+         self.node0_low_ctrls = self._create_channel_group(
+             num_channels=self._node0_channels,
+@@ -135,12 +185,21 @@ class TwoTierMemory(AbstractMemorySystem):
+             "_node0_ctrls",
+             list(self.node0_low_ctrls) + list(self.node0_high_ctrls),
+         )
++        # With host crypto, AES is charged on the host side of the CXL link
++        # (MacStoreLink), not in the device's memory controller.
+         self.slow_ctrls = self._create_channel_group(
+             num_channels=self._node1_channels,
+             dram_cls=DDR5_4400_4x8_32GiB,
+             static_latency="10ns",
+-            aes_latency=aes_latency,
++            aes_latency="0ns" if inmem_host_crypto else aes_latency,
+         )
++        for ctrl in self.slow_ctrls:
++            ctrl.dram.ecc_cas_on_write = inmem_ecc_cas
++            ctrl.dram.tCCD_L_WR_CAS = inmem_tccd_l_wr_cas
++            ctrl.dram.tECC_CAS = inmem_ecc_cas_latency
++            ctrl.dram.ecc_pad_interval = inmem_ecc_pad_interval
++            ctrl.dram.ecc_pad_depth = inmem_ecc_pad_depth
++            ctrl.dram.ecc_pad_blocks_per_write = inmem_pad_blocks_per_write
+         self.slow_cxl_link = CxlMemLink(
+             flit_size_bytes=cxl_flit_size_bytes,
+             bandwidth=cxl_link_bandwidth,
+@@ -270,6 +329,56 @@ class TwoTierMemory(AbstractMemorySystem):
+         self.add_child("node0_high_integrity_links", node0_high_links)
+         self.add_child("node1_integrity_links", node1_links)
+ 
++    def _node1_host_links_enabled(self) -> bool:
++        return self._mac_store_enable or self._inmem_host_crypto
++
++    def _configure_mac_store_links(self) -> None:
++        """InMem host side, one link per node1 channel.
++
++        Finite MAC_old store (mac_store_enable): the total store
++        (mac_store_bytes) is split evenly across the node1 channels; lines
++        are interleaved across channels at 64 B. Host crypto
++        (inmem_host_crypto): per-channel AES and MAC engines.
++        """
++        if (
++            not self._node1_host_links_enabled()
++            or self.node1_mac_store_links
++        ):
++            return
++        entries = self._mac_store_bytes // (
++            self._mac_store_mac_bytes * self._node1_channels
++        )
++        links = []
++        for channel in range(self._node1_channels):
++            link = MacStoreLink(
++                visible_range=self.node1_channel_ranges[channel],
++                enable=self._mac_store_enable,
++                line_bytes=self._interleaving_size,
++                mac_bytes=self._mac_store_mac_bytes,
++                entries=entries,
++                assoc=self._mac_store_assoc,
++                fetch_bytes=self._mac_store_fetch_bytes,
++                crypto_enable=self._inmem_host_crypto,
++                aes_latency=(
++                    self._aes_latency if self._inmem_host_crypto else "0ns"
++                ),
++                aes_counter_mode=self._inmem_aes_counter_mode,
++                aes_block_interval=self._inmem_aes_block_interval,
++                mac_latency=self._inmem_mac_latency,
++                mac_interval=self._inmem_mac_interval,
++                mac_verify_blocking=self._inmem_mac_verify_blocking,
++                pad_blocks_per_write=self._inmem_pad_blocks_per_write,
++            )
++            link.mem_side_port = self.slow_cxl_link.cpu_side_ports[channel]
++            links.append(link)
++        object.__setattr__(self, "node1_mac_store_links", links)
++        self.add_child("node1_mac_store_links", links)
++
++    def _node1_ingress_port(self, channel: int) -> Port:
++        if self._node1_host_links_enabled():
++            return self.node1_mac_store_links[channel].cpu_side_port
++        return self.slow_cxl_link.cpu_side_ports[channel]
++
+     def _all_controllers(self) -> List[MemCtrl]:
+         return self._node0_ctrls + list(self.slow_ctrls)
+ 
+@@ -301,7 +410,7 @@ class TwoTierMemory(AbstractMemorySystem):
+         return self._node0_ctrls[0].port
+ 
+     def get_slow_port(self) -> Port:
+-        return self.slow_cxl_link.cpu_side_ports[0]
++        return self._node1_ingress_port(0)
+ 
+     @overrides(AbstractMemorySystem)
+     def incorporate_memory(self, board: AbstractBoard) -> None:
+@@ -356,7 +465,7 @@ class TwoTierMemory(AbstractMemorySystem):
+         ] + [
+             (
+                 self.node1_channel_ranges[channel],
+-                self.slow_cxl_link.cpu_side_ports[channel],
++                self._node1_ingress_port(channel),
+             )
+             for channel in range(self._node1_channels)
+         ]
+@@ -415,3 +524,4 @@ class TwoTierMemory(AbstractMemorySystem):
+         )
+         self._configure_slow_cxl_link()
+         self._configure_integrity_links()
++        self._configure_mac_store_links()
