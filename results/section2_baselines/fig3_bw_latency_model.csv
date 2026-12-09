@@ -1,0 +1,8 @@
+variant,saturation_GiBps
+Local,203.03
+Local(C),203.03
+CXL,48.43
+CXL(C) = B1,48.43
+CXL(C+I, MAC in ECC, +10 ns) = B3,48.43
+CXL(C+I, separate MAC) = B2,24.21
+InMem (= SecDDR/B7 for reads),46.55

@@ -1,0 +1,37 @@
+kernel,variant,label,ipc,overhead_pct,source,baseline_source
+bc,baseline,Unprotected (B0),0.19899743,0.0,step21 rerun,step21 rerun
+bc,aes,C (B1),0.162387,22.54517295103673,step21 rerun,step21 rerun
+bc,tdx_ci_v10,"C+I, MAC in ECC, +10 ns verify (B3)",0.15514381,28.266432286276853,step21 rerun,step21 rerun
+bc,aes_mac,"C+I, separate MAC request (B2)",0.15792791,26.005232387359523,step21 rerun,step21 rerun
+bc,inmem,InMem (perf. = SecDDR/B7 at 1 core),0.16225075,22.648080209182385,step21 rerun,step21 rerun
+bc,inmem_low,InMem(Resize),0.14921708,33.36102676717705,step21 rerun,step21 rerun
+bc,inmem_cost,"InMem(Resize), cost model",0.14578198,36.50344850577554,step21 rerun,step21 rerun
+bc,inmem_cost_mac256k,"InMem, 256 KiB MAC_old store, cost model",0.15837936,25.646062719283623,step21 rerun,step21 rerun
+bc,tree_b4,"SGX MEE tree (B4, simulated, no MAC check)",0.14225176,39.89101435370641,step21 rerun,step21 rerun
+bc,tree_b4_mac,"SGX MEE tree (B4, simulated) + 10 ns check on all reads",0.13660426,45.67439551299497,step21 rerun,step21 rerun
+bc,tree_b6,"Morphable-shaped tree (B6, simulated, no MAC check, no overflow)",0.16217485,22.70548115197886,step21 rerun,step21 rerun
+bc,tree_b6_mac,"Morphable-shaped tree (B6, simulated) + 10 ns check on all reads",0.15462399,28.697642584439855,step21 rerun,step21 rerun
+pr,baseline,Unprotected (B0),0.37743149,0.0,step21 rerun,step21 rerun
+pr,aes,C (B1),0.30748157,22.74930494208156,step21 rerun,step21 rerun
+pr,tdx_ci_v10,"C+I, MAC in ECC, +10 ns verify (B3)",0.29411108,28.329571942682307,step21 rerun,step21 rerun
+pr,aes_mac,"C+I, separate MAC request (B2)",0.30058724,25.56470793637149,step21 rerun,step21 rerun
+pr,inmem,InMem (perf. = SecDDR/B7 at 1 core),0.30746801,22.754718450221855,step21 rerun,step21 rerun
+pr,inmem_low,InMem(Resize),0.29580295,27.595580098170068,step21 rerun,step21 rerun
+pr,inmem_cost,"InMem(Resize), cost model",0.28844871,30.848735638304635,step21 rerun,step21 rerun
+pr,inmem_cost_mac256k,"InMem, 256 KiB MAC_old store, cost model",0.30007381,25.779550704541656,step21 rerun,step21 rerun
+pr,tree_b4,"SGX MEE tree (B4, simulated, no MAC check)",0.29715485,27.01508657859697,step21 rerun,step21 rerun
+pr,tree_b4_mac,"SGX MEE tree (B4, simulated) + 10 ns check on all reads",0.28474009,32.55298542611263,step21 rerun,step21 rerun
+pr,tree_b6,"Morphable-shaped tree (B6, simulated, no MAC check, no overflow)",0.3071678,22.874692594731606,step21 rerun,step21 rerun
+pr,tree_b6_mac,"Morphable-shaped tree (B6, simulated) + 10 ns check on all reads",0.29388036,28.430321100736357,step21 rerun,step21 rerun
+pr_spmv,baseline,Unprotected (B0),0.2773117,0.0,step21 rerun,step21 rerun
+pr_spmv,aes,C (B1),0.22226343,24.767128807469586,step21 rerun,step21 rerun
+pr_spmv,tdx_ci_v10,"C+I, MAC in ECC, +10 ns verify (B3)",0.21039496,31.805296096446423,step21 rerun,step21 rerun
+pr_spmv,aes_mac,"C+I, separate MAC request (B2)",0.21686555,27.87263813916041,step21 rerun,step21 rerun
+pr_spmv,inmem,InMem (perf. = SecDDR/B7 at 1 core),0.22226358,24.767044605328504,step21 rerun,step21 rerun
+pr_spmv,inmem_low,InMem(Resize),0.21810961,27.14327442976949,step21 rerun,step21 rerun
+pr_spmv,inmem_cost,"InMem(Resize), cost model",0.2110509,31.395649106447763,step21 rerun,step21 rerun
+pr_spmv,inmem_cost_mac256k,"InMem, 256 KiB MAC_old store, cost model",0.21482228,29.088891524659367,step21 rerun,step21 rerun
+pr_spmv,tree_b4,"SGX MEE tree (B4, simulated, no MAC check)",0.21405931,29.54900209666189,step21 rerun,step21 rerun
+pr_spmv,tree_b4_mac,"SGX MEE tree (B4, simulated) + 10 ns check on all reads",0.2042724,35.75583387672538,step21 rerun,step21 rerun
+pr_spmv,tree_b6,"Morphable-shaped tree (B6, simulated, no MAC check, no overflow)",0.22209999,24.858943037322966,step21 rerun,step21 rerun
+pr_spmv,tree_b6_mac,"Morphable-shaped tree (B6, simulated) + 10 ns check on all reads",0.21020331,31.92546777688705,step21 rerun,step21 rerun

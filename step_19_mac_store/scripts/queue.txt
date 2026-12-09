@@ -1,0 +1,15 @@
+# Step 19 queue: "<kernel> <variant>", top to bottom; finished points are skipped.
+# Ordered for a first result by 14:00: inmem (MAC_old always on chip) vs inmem_mac0 (every write fetches it),
+# then the normalisation points, then the MAC-store size sweep, then GAPBS sanity points.
+stream inmem
+stream inmem_mac0
+stream baseline
+stream aes
+stream inmem_mac256k
+stream inmem_mac128k
+stream inmem_mac1m
+# GAPBS (read-dominated): B0/C/InMem for these kernels are reused from Step 17's full-flow runs.
+bc inmem_mac0
+bc inmem_mac256k
+pr_spmv inmem_mac0
+pr_spmv inmem_mac256k

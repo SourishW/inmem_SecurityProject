@@ -1,0 +1,1081 @@
+InMem: simulated SGX-MEE-style counter tree (IntegrityTreeMemLink)
+
+Adds IntegrityTreeMemLink, a memory-side link that models an integrity
+counter tree (variants tree_b4 = SGX MEE, tree_b6 = Morphable Counters)
+used by Step 19 (tree_b4/tree_b6) and the Step 21 rerun, and wires it into
+TieredMemory (tiered.py) and the build (SConscript).
+
+Apply on gem5 HEAD after 0001-inmem-cost-model.patch and
+0002-optional-zero-page-checkpoint-restore.patch:
+  cd gem5 && git apply ../step_20_inmem_cost_model/patches/000{1,2,3}-*.patch
+---
+diff --git a/src/mem/IntegrityTreeMemLink.py b/src/mem/IntegrityTreeMemLink.py
+new file mode 100644
+index 0000000..32890fb
+--- /dev/null
++++ b/src/mem/IntegrityTreeMemLink.py
+@@ -0,0 +1,50 @@
++# Copyright (c) 2026
++# SPDX-License-Identifier: BSD-3-Clause
++
++from m5.objects.ClockedObject import ClockedObject
++from m5.params import *
++
++
++class IntegrityTreeMemLink(ClockedObject):
++    """Counter-tree freshness timing model (SGX-MEE style), one per memory node.
++
++    EVALUATION_PLAN.md B4 (ctr_per_line=8, arity=8) / B6-shaped (128, 128).
++    Sits between the host cache hierarchy and one node's channels (port i of
++    each vector serves port_ranges[i]). Holds a write-back, set-associative
++    metadata cache of counter lines and tree nodes; misses fetch the node and
++    every uncached ancestor (in parallel) from a hidden metadata region at the
++    top of the node. MACs are assumed to live in ECC bits (Synergy-style), so
++    there is no MAC traffic. Timing only: no data is changed.
++    """
++
++    type = "IntegrityTreeMemLink"
++    cxx_header = "mem/integrity_tree_mem_link.hh"
++    cxx_class = "gem5::IntegrityTreeMemLink"
++
++    cpu_side_ports = VectorResponsePort("Ports toward the cache hierarchy")
++    mem_side_ports = VectorRequestPort("Ports toward this node's channels")
++    port_ranges = VectorParam.AddrRange("Address range served by port i")
++
++    line_bytes = Param.Unsigned(64, "Protected data line size")
++    ctr_per_line = Param.Unsigned(8, "Counters per 64 B counter line")
++    arity = Param.Unsigned(8, "Children per tree node")
++    protected_base = Param.Addr(0, "Lowest protected physical address")
++    protected_bytes = Param.MemorySize(
++        "16GiB", "Protected capacity (sets tree depth and node count)"
++    )
++    meta_region_end = Param.Addr(
++        "End (exclusive) of the hidden metadata region; it ends here and "
++        "grows down. Must lie inside the port ranges."
++    )
++    miss_latency = Param.Latency(
++        "40ns",
++        "Extra read latency after the last missing metadata node arrives: the "
++        "pad AES(counter) cannot start before the counter is known (node MAC "
++        "checks run in parallel). Hits pay nothing extra.",
++    )
++    cache_bytes = Param.MemorySize("64KiB", "Metadata cache capacity")
++    cache_assoc = Param.Unsigned(8, "Metadata cache associativity")
++    request_queue_size = Param.Unsigned(128, "Max queued downstream packets")
++    max_outstanding = Param.Unsigned(
++        256, "Max protected requests waiting on the tree"
++    )
+diff --git a/src/mem/SConscript b/src/mem/SConscript
+index 8e7d1b6..95fdfa1 100644
+--- a/src/mem/SConscript
++++ b/src/mem/SConscript
+@@ -69,8 +69,10 @@ SimObject('CxlMemLink.py', sim_objects=['CxlMemLink'])
+ DebugFlag('CxlMemLink')
+ SimObject('IntegrityMemLink.py', sim_objects=['IntegrityMemLink'])
+ SimObject('MacStoreLink.py', sim_objects=['MacStoreLink'])
++SimObject('IntegrityTreeMemLink.py', sim_objects=['IntegrityTreeMemLink'])
+ DebugFlag('IntegrityMemLink')
+ DebugFlag('MacStoreLink')
++DebugFlag('IntegrityTreeMemLink')
+ SimObject('MemDelay.py', sim_objects=['MemDelay', 'SimpleMemDelay'])
+ SimObject('PortTerminator.py', sim_objects=['PortTerminator'])
+ SimObject('ThreadBridge.py', sim_objects=['ThreadBridge'])
+@@ -112,6 +114,7 @@ Source('serial_link.cc')
+ Source('cxl_mem_link.cc')
+ Source('integrity_mem_link.cc')
+ Source('mac_store_link.cc')
++Source('integrity_tree_mem_link.cc')
+ Source('mem_delay.cc')
+ Source('port_terminator.cc')
+ 
+diff --git a/src/mem/integrity_tree_mem_link.cc b/src/mem/integrity_tree_mem_link.cc
+new file mode 100644
+index 0000000..ab60132
+--- /dev/null
++++ b/src/mem/integrity_tree_mem_link.cc
+@@ -0,0 +1,631 @@
++/*
++ * Copyright (c) 2026
++ * SPDX-License-Identifier: BSD-3-Clause
++ */
++
++#include "mem/integrity_tree_mem_link.hh"
++
++#include <algorithm>
++
++#include "base/logging.hh"
++#include "base/trace.hh"
++#include "debug/IntegrityTreeMemLink.hh"
++
++namespace gem5
++{
++
++// ------------------------------------------------------------- ports ---
++
++IntegrityTreeMemLink::MemPort::MemPort(const std::string &name,
++                                       IntegrityTreeMemLink &l, PortID i)
++    : RequestPort(name), link(l),
++      sendEvent([this] { trySendTiming(); }, name), id(i)
++{}
++
++IntegrityTreeMemLink::CpuPort::CpuPort(const std::string &name,
++                                       IntegrityTreeMemLink &l, PortID i)
++    : ResponsePort(name), link(l),
++      sendEvent([this] { trySendTiming(); }, name), id(i)
++{}
++
++void
++IntegrityTreeMemLink::MemPort::schedTimingReq(PacketPtr pkt, Tick when)
++{
++    if (transmitList.empty() && !sendEvent.scheduled())
++        link.schedule(sendEvent, std::max(when, curTick()));
++    transmitList.push_back({when, pkt});
++}
++
++void
++IntegrityTreeMemLink::MemPort::trySendTiming()
++{
++    assert(!transmitList.empty());
++    if (sendTimingReq(transmitList.front().pkt)) {
++        transmitList.pop_front();
++        if (!transmitList.empty()) {
++            link.schedule(sendEvent,
++                          std::max(transmitList.front().tick, curTick()));
++        }
++        link.retryAll();
++    }
++}
++
++void
++IntegrityTreeMemLink::MemPort::recvReqRetry()
++{
++    if (!transmitList.empty() && !sendEvent.scheduled())
++        trySendTiming();
++}
++
++void
++IntegrityTreeMemLink::MemPort::recvRangeChange()
++{
++    for (auto &p : link.cpuPorts)
++        p->sendRangeChange();
++}
++
++bool
++IntegrityTreeMemLink::MemPort::trySatisfyFunctional(PacketPtr pkt)
++{
++    for (auto &d : transmitList) {
++        if (pkt->trySatisfyFunctional(d.pkt)) {
++            pkt->makeResponse();
++            return true;
++        }
++    }
++    return false;
++}
++
++bool
++IntegrityTreeMemLink::MemPort::recvTimingResp(PacketPtr pkt)
++{
++    if (auto *ms = dynamic_cast<MetaSenderState *>(pkt->senderState)) {
++        pkt->popSenderState();
++        link.metaResponse(pkt, ms);
++        delete ms;
++        link.retryAll();
++        return true;
++    }
++    if (auto *ds = dynamic_cast<DataSenderState *>(pkt->senderState)) {
++        pkt->popSenderState();
++        Req *r = ds->req;
++        delete ds;
++        link.dataResponse(pkt, r, id);
++        return true;
++    }
++    link.cpuPorts[id]->schedTimingResp(
++        pkt, curTick() + pkt->headerDelay + pkt->payloadDelay);
++    pkt->headerDelay = pkt->payloadDelay = 0;
++    return true;
++}
++
++void
++IntegrityTreeMemLink::CpuPort::schedTimingResp(PacketPtr pkt, Tick when)
++{
++    if (transmitList.empty() && !sendEvent.scheduled())
++        link.schedule(sendEvent, std::max(when, curTick()));
++    transmitList.push_back({when, pkt});
++}
++
++void
++IntegrityTreeMemLink::CpuPort::trySendTiming()
++{
++    assert(!transmitList.empty());
++    if (sendTimingResp(transmitList.front().pkt)) {
++        transmitList.pop_front();
++        if (!transmitList.empty()) {
++            link.schedule(sendEvent,
++                          std::max(transmitList.front().tick, curTick()));
++        }
++    }
++}
++
++void
++IntegrityTreeMemLink::CpuPort::recvRespRetry()
++{
++    if (!transmitList.empty() && !sendEvent.scheduled())
++        trySendTiming();
++}
++
++void
++IntegrityTreeMemLink::CpuPort::retryStalledReq()
++{
++    if (retryReq && link.canAccept()) {
++        retryReq = false;
++        sendRetryReq();
++    }
++}
++
++bool
++IntegrityTreeMemLink::CpuPort::recvTimingReq(PacketPtr pkt)
++{
++    if (retryReq)
++        return false;
++    if (!link.canAccept()) {
++        retryReq = true;
++        ++link.rejectedReqs;
++        return false;
++    }
++    const Tick when = curTick() + pkt->headerDelay + pkt->payloadDelay;
++    pkt->headerDelay = pkt->payloadDelay = 0;
++
++    if (!link.protects(pkt)) {
++        link.memPorts[id]->schedTimingReq(pkt, when);
++        return true;
++    }
++
++    Req *r = link.newReq();
++    r->pkt = pkt;
++    r->port = id;
++    r->isWrite = pkt->isWrite();
++    r->line = pkt->getAddr() & ~Addr(link.lineBytes - 1);
++    r->arrival = curTick();
++    if (r->isWrite)
++        ++link.writes;
++    else
++        ++link.reads;
++
++    const uint64_t idx0 =
++        (r->line - link.protectedBase) / link.lineBytes / link.ctrPerLine;
++    link.startChain(0, idx0, r);
++    r->missed = r->waiting > 0;
++    if (r->waiting == 0)
++        r->chainDone = true;
++
++    auto it = link.lineQueue.find(r->line);
++    const bool blocked = it != link.lineQueue.end() && !it->second.empty();
++    if (!blocked && (!r->isWrite || r->chainDone)) {
++        link.forward(r);
++    } else {
++        link.lineQueue[r->line].push_back(r);
++        if (blocked)
++            ++link.heldBehindLine;
++    }
++    return true;
++}
++
++Tick
++IntegrityTreeMemLink::CpuPort::recvAtomic(PacketPtr pkt)
++{
++    return link.memPorts[link.portFor(pkt->getAddr())]->sendAtomic(pkt);
++}
++
++Tick
++IntegrityTreeMemLink::CpuPort::recvAtomicBackdoor(PacketPtr pkt,
++                                                  MemBackdoorPtr &backdoor)
++{
++    return link.memPorts[link.portFor(pkt->getAddr())]
++        ->sendAtomicBackdoor(pkt, backdoor);
++}
++
++void
++IntegrityTreeMemLink::CpuPort::recvFunctional(PacketPtr pkt)
++{
++    for (auto &kv : link.lineQueue) {
++        for (Req *r : kv.second) {
++            if (pkt->trySatisfyFunctional(r->pkt)) {
++                pkt->makeResponse();
++                return;
++            }
++        }
++    }
++    for (auto &mp : link.memPorts) {
++        if (mp->trySatisfyFunctional(pkt))
++            return;
++    }
++    link.memPorts[link.portFor(pkt->getAddr())]->sendFunctional(pkt);
++}
++
++void
++IntegrityTreeMemLink::CpuPort::recvMemBackdoorReq(const MemBackdoorReq &req,
++                                                  MemBackdoorPtr &backdoor)
++{
++    link.memPorts[link.portFor(req.range().start())]
++        ->sendMemBackdoorReq(req, backdoor);
++}
++
++AddrRangeList
++IntegrityTreeMemLink::CpuPort::getAddrRanges() const
++{
++    return {link.portRanges[id]};
++}
++
++// ------------------------------------------------------------ object ---
++
++IntegrityTreeMemLink::IntegrityTreeMemLink(const Params &p)
++    : ClockedObject(p),
++      portRanges(p.port_ranges.begin(), p.port_ranges.end()),
++      lineBytes(p.line_bytes),
++      ctrPerLine(p.ctr_per_line),
++      arity(p.arity),
++      protectedBase(p.protected_base),
++      protectedBytes(p.protected_bytes),
++      requestQueueSize(p.request_queue_size),
++      maxOutstanding(p.max_outstanding),
++      missLatency(p.miss_latency),
++      ADD_STAT(reads, statistics::units::Count::get(), "Protected reads"),
++      ADD_STAT(writes, statistics::units::Count::get(), "Protected writes"),
++      ADD_STAT(ctrHits, statistics::units::Count::get(),
++               "Accesses whose counter line was in the metadata cache"),
++      ADD_STAT(ctrMisses, statistics::units::Count::get(),
++               "Accesses whose counter line was not cached"),
++      ADD_STAT(fetchesPerLevel, statistics::units::Count::get(),
++               "Metadata node fetches per tree level (0 = counter lines)"),
++      ADD_STAT(metaWritebacks, statistics::units::Count::get(),
++               "Dirty metadata nodes written back"),
++      ADD_STAT(readVerifyStallTicks, statistics::units::Tick::get(),
++               "Ticks read data waited for tree verification after arriving "
++               "(includes miss_latency)"),
++      ADD_STAT(missPenaltyReads, statistics::units::Count::get(),
++               "Reads that needed a metadata fetch and paid miss_latency"),
++      ADD_STAT(writeHoldTicks, statistics::units::Tick::get(),
++               "Ticks writes were held before being sent"),
++      ADD_STAT(heldBehindLine, statistics::units::Count::get(),
++               "Requests held behind an earlier request to the same line"),
++      ADD_STAT(rejectedReqs, statistics::units::Count::get(),
++               "Requests refused for lack of queue space")
++{
++    fatal_if(portRanges.empty(), "IntegrityTreeMemLink needs port_ranges");
++    fatal_if(ctrPerLine == 0 || arity < 2 || lineBytes == 0 ||
++             (lineBytes & (lineBytes - 1)), "bad tree geometry");
++    for (PortID i = 0; i < (PortID)portRanges.size(); ++i) {
++        memPorts.emplace_back(new MemPort(
++            csprintf("%s.mem_side_ports[%d]", name(), i), *this, i));
++        cpuPorts.emplace_back(new CpuPort(
++            csprintf("%s.cpu_side_ports[%d]", name(), i), *this, i));
++    }
++
++    uint64_t n = (protectedBytes / lineBytes + ctrPerLine - 1) / ctrPerLine;
++    Addr off = 0;
++    while (n > 1) {
++        levelNodes.push_back(n);
++        levelBase.push_back(off);
++        off += n * lineBytes;
++        n = (n + arity - 1) / arity;
++    }
++    numLevels = levelNodes.size();
++    fatal_if(off > p.meta_region_end, "metadata region does not fit");
++    metaBase = p.meta_region_end - off;
++    fatal_if(portFor(metaBase) < 0 || portFor(p.meta_region_end - 1) < 0,
++             "metadata region [%#x, %#x) is outside the port ranges",
++             metaBase, p.meta_region_end);
++
++    const uint64_t entries = std::max<uint64_t>(1, p.cache_bytes / lineBytes);
++    assoc = std::max<uint64_t>(1, std::min<uint64_t>(p.cache_assoc, entries));
++    numSets = std::max<uint64_t>(1, entries / assoc);
++    ways.resize(numSets * assoc);
++
++    inform("%s: %u in-memory tree levels (ctr/line %llu, arity %llu, "
++           "protected %llu B), metadata region [%#x, %#x), cache %llu x %llu",
++           name(), numLevels, ctrPerLine, arity, protectedBytes, metaBase,
++           p.meta_region_end, numSets, assoc);
++}
++
++void
++IntegrityTreeMemLink::regStats()
++{
++    ClockedObject::regStats();
++    fetchesPerLevel.init(std::max(1u, numLevels));
++}
++
++Port &
++IntegrityTreeMemLink::getPort(const std::string &if_name, PortID idx)
++{
++    if (if_name == "mem_side_ports" && idx >= 0 && idx < (PortID)memPorts.size())
++        return *memPorts[idx];
++    if (if_name == "cpu_side_ports" && idx >= 0 && idx < (PortID)cpuPorts.size())
++        return *cpuPorts[idx];
++    return ClockedObject::getPort(if_name, idx);
++}
++
++void
++IntegrityTreeMemLink::init()
++{
++    for (size_t i = 0; i < cpuPorts.size(); ++i) {
++        fatal_if(!cpuPorts[i]->isConnected() || !memPorts[i]->isConnected(),
++                 "IntegrityTreeMemLink port %d is not connected", i);
++        cpuPorts[i]->sendRangeChange();
++    }
++}
++
++PortID
++IntegrityTreeMemLink::portFor(Addr addr) const
++{
++    for (PortID i = 0; i < (PortID)portRanges.size(); ++i) {
++        if (portRanges[i].contains(addr))
++            return i;
++    }
++    return -1;
++}
++
++bool
++IntegrityTreeMemLink::protects(PacketPtr pkt) const
++{
++    const Addr a = pkt->getAddr();
++    return (pkt->isRead() || pkt->isWrite()) && pkt->getSize() != 0 &&
++           a >= protectedBase && a < protectedBase + protectedBytes &&
++           numLevels > 0;
++}
++
++Addr
++IntegrityTreeMemLink::metaAddr(uint64_t key) const
++{
++    return metaBase + levelBase[keyLevel(key)] + keyIdx(key) * lineBytes;
++}
++
++uint64_t
++IntegrityTreeMemLink::setOf(uint64_t key) const
++{
++    uint64_t x = key;
++    x ^= x >> 30; x *= 0xbf58476d1ce4e5b9ULL;
++    x ^= x >> 27; x *= 0x94d049bb133111ebULL;
++    x ^= x >> 31;
++    return x % numSets;
++}
++
++IntegrityTreeMemLink::Way *
++IntegrityTreeMemLink::find(uint64_t key)
++{
++    Way *set = &ways[setOf(key) * assoc];
++    for (uint64_t w = 0; w < assoc; ++w) {
++        if (set[w].valid && set[w].key == key) {
++            set[w].lastUse = ++useClock;
++            return &set[w];
++        }
++    }
++    return nullptr;
++}
++
++void
++IntegrityTreeMemLink::fill(uint64_t key)
++{
++    if (find(key))
++        return;
++    Way *set = &ways[setOf(key) * assoc];
++    Way *victim = &set[0];
++    for (uint64_t w = 0; w < assoc; ++w) {
++        if (!set[w].valid) {
++            victim = &set[w];
++            break;
++        }
++        if (set[w].lastUse < victim->lastUse)
++            victim = &set[w];
++    }
++    const bool wb = victim->valid && victim->dirty;
++    const uint64_t old = victim->key;
++    victim->valid = true;
++    victim->dirty = false;
++    victim->key = key;
++    victim->lastUse = ++useClock;
++    if (wb) {
++        ++metaWritebacks;
++        issueMeta(old, false);
++        dirtyParent(old);   // parent's counter/hash changes
++    }
++}
++
++void
++IntegrityTreeMemLink::markDirty(uint64_t key)
++{
++    if (Way *w = find(key)) {
++        w->dirty = true;
++        return;
++    }
++    if (!pendingFetch.count(key))
++        startChain(keyLevel(key), keyIdx(key), nullptr);
++    dirtyOnFill.insert(key);
++}
++
++void
++IntegrityTreeMemLink::dirtyParent(uint64_t key)
++{
++    const unsigned lvl = keyLevel(key) + 1;
++    if (lvl >= numLevels)
++        return;   // parent is the on-chip root
++    markDirty(makeKey(lvl, keyIdx(key) / arity));
++}
++
++void
++IntegrityTreeMemLink::startChain(unsigned level, uint64_t idx, Req *req)
++{
++    for (unsigned lvl = level; lvl < numLevels; ++lvl, idx /= arity) {
++        const uint64_t key = makeKey(lvl, idx);
++        if (find(key)) {
++            if (lvl == 0 && req)
++                ++ctrHits;
++            return;
++        }
++        if (lvl == 0 && req)
++            ++ctrMisses;
++        auto it = pendingFetch.find(key);
++        if (it != pendingFetch.end()) {
++            if (req) {
++                it->second.push_back(req);
++                ++req->waiting;
++            }
++            return;
++        }
++        auto &waiters = pendingFetch[key];
++        if (req) {
++            waiters.push_back(req);
++            ++req->waiting;
++        }
++        ++fetchesPerLevel[lvl];
++        issueMeta(key, true);
++    }
++}
++
++void
++IntegrityTreeMemLink::issueMeta(uint64_t key, bool fetch)
++{
++    const Addr addr = metaAddr(key);
++    Request::Flags flags;
++    flags.set(Request::NO_ACCESS);
++    auto rq = std::make_shared<Request>(addr, lineBytes, flags,
++                                        Request::wbRequestorId);
++    PacketPtr pkt = new Packet(rq, fetch ? MemCmd::ReadReq : MemCmd::WriteReq);
++    pkt->allocate();
++    pkt->pushSenderState(new MetaSenderState(key, fetch));
++    const PortID port = portFor(addr);
++    panic_if(port < 0, "metadata address %#x unmapped", addr);
++    DPRINTF(IntegrityTreeMemLink, "%s L%u node %llu @%#x\n",
++            fetch ? "fetch" : "writeback", keyLevel(key), keyIdx(key), addr);
++    memPorts[port]->schedTimingReq(pkt, curTick());
++}
++
++void
++IntegrityTreeMemLink::metaResponse(PacketPtr pkt, MetaSenderState *st)
++{
++    delete pkt;
++    if (!st->fetch)
++        return;
++    const uint64_t key = st->key;
++    auto it = pendingFetch.find(key);
++    panic_if(it == pendingFetch.end(), "unexpected metadata fill");
++    std::vector<Req *> waiters = std::move(it->second);
++    pendingFetch.erase(it);
++    fill(key);
++    if (dirtyOnFill.erase(key))
++        markDirty(key);
++    for (Req *r : waiters) {
++        if (--r->waiting == 0)
++            chainReady(r);
++    }
++}
++
++void
++IntegrityTreeMemLink::chainReady(Req *r)
++{
++    r->chainDone = true;
++    r->chainTick = curTick();
++    const Addr line = r->line;
++    if (!r->isWrite && r->dataDone)
++        releaseRead(r, curTick() + missLatency);
++    drainLine(line);
++}
++
++void
++IntegrityTreeMemLink::drainLine(Addr line)
++{
++    auto it = lineQueue.find(line);
++    if (it == lineQueue.end())
++        return;
++    auto &q = it->second;
++    while (!q.empty()) {
++        Req *head = q.front();
++        if (head->isWrite && !head->chainDone)
++            break;
++        q.pop_front();
++        forward(head);
++    }
++    if (q.empty())
++        lineQueue.erase(it);
++}
++
++void
++IntegrityTreeMemLink::forward(Req *r)
++{
++    r->forwarded = true;
++    if (r->isWrite) {
++        writeHoldTicks += curTick() - r->arrival;
++        const uint64_t idx0 =
++            (r->line - protectedBase) / lineBytes / ctrPerLine;
++        markDirty(makeKey(0, idx0));   // counter increment
++        memPorts[r->port]->schedTimingReq(r->pkt, curTick());
++        finish(r);
++        return;
++    }
++    r->pkt->pushSenderState(new DataSenderState(r));
++    memPorts[r->port]->schedTimingReq(r->pkt, curTick());
++}
++
++void
++IntegrityTreeMemLink::dataResponse(PacketPtr pkt, Req *r, PortID port)
++{
++    r->pkt = pkt;
++    r->dataDone = true;
++    r->dataTick = curTick();
++    if (r->chainDone && !r->missed) {
++        cpuPorts[port]->schedTimingResp(
++            pkt, curTick() + pkt->headerDelay + pkt->payloadDelay);
++        pkt->headerDelay = pkt->payloadDelay = 0;
++        finish(r);
++        return;
++    }
++    const Tick ready = curTick() + pkt->headerDelay + pkt->payloadDelay;
++    pkt->headerDelay = pkt->payloadDelay = 0;
++    r->dataTick = ready;
++    if (r->chainDone)
++        releaseRead(r, std::max(ready, r->chainTick + missLatency));
++}
++
++/**
++ * Release a read that needed metadata. Counter-mode decryption needs the
++ * counter: once the last missing node has arrived (its controller response
++ * already includes the parity AES latency, read here as the node's MAC
++ * check), the pad AES(counter) takes miss_latency more. With the 40 ns
++ * serial AES that every variant pays on the data itself, this is the extra
++ * a counter miss costs over a hit. Delayed releases bypass the per-port FIFO
++ * (its head would otherwise hold back later, unrelated hits).
++ */
++void
++IntegrityTreeMemLink::releaseRead(Req *r, Tick when)
++{
++    PacketPtr pkt = r->pkt;
++    const PortID port = r->port;
++    readVerifyStallTicks += when - std::min(when, r->dataTick);
++    ++missPenaltyReads;
++    finish(r);
++    if (when <= curTick()) {
++        cpuPorts[port]->schedTimingResp(pkt, curTick());
++        return;
++    }
++    auto *ev = new EventFunctionWrapper(
++        [this, pkt, port] { cpuPorts[port]->schedTimingResp(pkt, curTick()); },
++        name() + ".missRelease", true);
++    schedule(ev, when);
++}
++
++IntegrityTreeMemLink::Req *
++IntegrityTreeMemLink::newReq()
++{
++    ++outstanding;
++    return new Req();
++}
++
++void
++IntegrityTreeMemLink::freeReq(Req *r)
++{
++    --outstanding;
++    delete r;
++}
++
++void
++IntegrityTreeMemLink::finish(Req *r)
++{
++    freeReq(r);
++    retryAll();
++}
++
++bool
++IntegrityTreeMemLink::canAccept() const
++{
++    if (outstanding >= maxOutstanding)
++        return false;
++    size_t q = 0;
++    for (auto &mp : memPorts)
++        q += mp->queued();
++    return q < requestQueueSize;
++}
++
++void
++IntegrityTreeMemLink::retryAll()
++{
++    for (auto &cp : cpuPorts) {
++        if (!canAccept())
++            return;
++        cp->retryStalledReq();
++    }
++}
++
++} // namespace gem5
+diff --git a/src/mem/integrity_tree_mem_link.hh b/src/mem/integrity_tree_mem_link.hh
+new file mode 100644
+index 0000000..597a80c
+--- /dev/null
++++ b/src/mem/integrity_tree_mem_link.hh
+@@ -0,0 +1,224 @@
++/*
++ * Copyright (c) 2026
++ * SPDX-License-Identifier: BSD-3-Clause
++ */
++
++#ifndef __MEM_INTEGRITY_TREE_MEM_LINK_HH__
++#define __MEM_INTEGRITY_TREE_MEM_LINK_HH__
++
++#include <deque>
++#include <memory>
++#include <unordered_map>
++#include <unordered_set>
++#include <vector>
++
++#include "base/addr_range.hh"
++#include "base/types.hh"
++#include "mem/packet.hh"
++#include "mem/port.hh"
++#include "params/IntegrityTreeMemLink.hh"
++#include "sim/clocked_object.hh"
++#include "sim/eventq.hh"
++#include "sim/stats.hh"
++
++namespace gem5
++{
++
++/**
++ * Counter-tree (SGX MEE style) freshness timing model for one memory node.
++ *
++ * Level 0 holds counter lines (ctr_per_line counters per 64 B line); level
++ * i+1 holds one node per `arity` level-i nodes; the single top node (root)
++ * is on chip. A protected access to data line L needs the level-0 node
++ * L/ctr and every ancestor up to the first one present in the metadata
++ * cache. Missing nodes are fetched in parallel (their addresses are known
++ * up front) from a hidden region at the top of the node and the access is
++ * verified when all of them have arrived:
++ *  - reads go to memory at once; the response is released when the data
++ *    has returned AND the chain is verified;
++ *  - writes are held until the chain is verified (the new counter value is
++ *    needed to encrypt), then the counter line is marked dirty;
++ *  - evicting a dirty node writes it back and dirties its parent (fetching
++ *    the parent if needed).
++ * Requests to the same data line are released in arrival order.
++ */
++class IntegrityTreeMemLink : public ClockedObject
++{
++  protected:
++    struct Req
++    {
++        PacketPtr pkt = nullptr;
++        PortID port = 0;
++        bool isWrite = false;
++        Addr line = 0;
++        Tick arrival = 0;
++        unsigned waiting = 0;
++        bool chainDone = false;
++        bool dataDone = false;   // read response arrived
++        bool forwarded = false;
++        bool missed = false;     // needed >= 1 metadata fetch
++        Tick dataTick = 0;
++        Tick chainTick = 0;      // when the last fetched node arrived
++    };
++
++    struct DataSenderState : public Packet::SenderState
++    {
++        Req *req;
++        explicit DataSenderState(Req *r) : req(r) {}
++    };
++
++    struct MetaSenderState : public Packet::SenderState
++    {
++        uint64_t key;
++        bool fetch;
++        MetaSenderState(uint64_t k, bool f) : key(k), fetch(f) {}
++    };
++
++    struct Way
++    {
++        bool valid = false;
++        bool dirty = false;
++        uint64_t key = 0;
++        uint64_t lastUse = 0;
++    };
++
++    struct Deferred
++    {
++        Tick tick;
++        PacketPtr pkt;
++    };
++
++    class MemPort : public RequestPort
++    {
++        IntegrityTreeMemLink &link;
++        std::deque<Deferred> transmitList;
++        EventFunctionWrapper sendEvent;
++
++      public:
++        const PortID id;
++        MemPort(const std::string &name, IntegrityTreeMemLink &l, PortID i);
++        size_t queued() const { return transmitList.size(); }
++        void schedTimingReq(PacketPtr pkt, Tick when);
++        void trySendTiming();
++        bool trySatisfyFunctional(PacketPtr pkt);
++
++      protected:
++        bool recvTimingResp(PacketPtr pkt) override;
++        void recvReqRetry() override;
++        void recvRangeChange() override;
++    };
++
++    class CpuPort : public ResponsePort
++    {
++        IntegrityTreeMemLink &link;
++        std::deque<Deferred> transmitList;
++        EventFunctionWrapper sendEvent;
++
++      public:
++        const PortID id;
++        bool retryReq = false;
++        CpuPort(const std::string &name, IntegrityTreeMemLink &l, PortID i);
++        void schedTimingResp(PacketPtr pkt, Tick when);
++        void trySendTiming();
++        void retryStalledReq();
++
++      protected:
++        bool recvTimingReq(PacketPtr pkt) override;
++        void recvRespRetry() override;
++        Tick recvAtomic(PacketPtr pkt) override;
++        Tick recvAtomicBackdoor(PacketPtr pkt,
++                                MemBackdoorPtr &backdoor) override;
++        void recvFunctional(PacketPtr pkt) override;
++        void recvMemBackdoorReq(const MemBackdoorReq &req,
++                                MemBackdoorPtr &backdoor) override;
++        AddrRangeList getAddrRanges() const override;
++    };
++
++    std::vector<std::unique_ptr<MemPort>> memPorts;
++    std::vector<std::unique_ptr<CpuPort>> cpuPorts;
++    const std::vector<AddrRange> portRanges;
++
++    const uint64_t lineBytes;
++    const uint64_t ctrPerLine;
++    const uint64_t arity;
++    const Addr protectedBase;
++    const uint64_t protectedBytes;
++    const uint64_t requestQueueSize;
++    const uint64_t maxOutstanding;
++    const Tick missLatency;
++
++    // tree geometry: nodes per level (level < numLevels are in memory;
++    // the root above them is on chip) and byte offset of each level
++    std::vector<uint64_t> levelNodes;
++    std::vector<Addr> levelBase;
++    Addr metaBase = 0;
++    unsigned numLevels = 0;
++
++    // metadata cache
++    uint64_t numSets = 0;
++    uint64_t assoc = 0;
++    std::vector<Way> ways;
++    uint64_t useClock = 0;
++
++    // in-flight node fetches -> requests waiting on them
++    std::unordered_map<uint64_t, std::vector<Req *>> pendingFetch;
++    std::unordered_set<uint64_t> dirtyOnFill;
++    // per data line FIFO of requests not yet forwarded
++    std::unordered_map<Addr, std::deque<Req *>> lineQueue;
++    std::vector<std::unique_ptr<Req>> reqPool;
++    size_t outstanding = 0;
++
++    static uint64_t makeKey(unsigned level, uint64_t idx)
++    {
++        return (uint64_t(level) << 56) | idx;
++    }
++    static unsigned keyLevel(uint64_t key) { return key >> 56; }
++    static uint64_t keyIdx(uint64_t key) { return key & ((1ULL << 56) - 1); }
++
++    PortID portFor(Addr addr) const;
++    bool protects(PacketPtr pkt) const;
++    Addr metaAddr(uint64_t key) const;
++    uint64_t setOf(uint64_t key) const;
++    Way *find(uint64_t key);
++    void fill(uint64_t key);
++    void markDirty(uint64_t key);
++    void dirtyParent(uint64_t key);
++    void startChain(unsigned level, uint64_t idx, Req *req);
++    void issueMeta(uint64_t key, bool fetch);
++    void metaResponse(PacketPtr pkt, MetaSenderState *st);
++    void chainReady(Req *req);
++    void drainLine(Addr line);
++    void forward(Req *req);
++    void dataResponse(PacketPtr pkt, Req *req, PortID port);
++    void releaseRead(Req *req, Tick when);
++    void finish(Req *req);
++    bool canAccept() const;
++    void retryAll();
++    Req *newReq();
++    void freeReq(Req *req);
++
++    statistics::Scalar reads;
++    statistics::Scalar writes;
++    statistics::Scalar ctrHits;
++    statistics::Scalar ctrMisses;
++    statistics::Vector fetchesPerLevel;
++    statistics::Scalar metaWritebacks;
++    statistics::Scalar readVerifyStallTicks;
++    statistics::Scalar missPenaltyReads;
++    statistics::Scalar writeHoldTicks;
++    statistics::Scalar heldBehindLine;
++    statistics::Scalar rejectedReqs;
++
++  public:
++    PARAMS(IntegrityTreeMemLink);
++    IntegrityTreeMemLink(const Params &p);
++
++    Port &getPort(const std::string &if_name,
++                  PortID idx = InvalidPortID) override;
++    void init() override;
++    void regStats() override;
++};
++
++} // namespace gem5
++
++#endif // __MEM_INTEGRITY_TREE_MEM_LINK_HH__
+diff --git a/src/python/gem5/components/memory/tiered.py b/src/python/gem5/components/memory/tiered.py
+index f52949e..20e0765 100644
+--- a/src/python/gem5/components/memory/tiered.py
++++ b/src/python/gem5/components/memory/tiered.py
+@@ -38,6 +38,7 @@ from m5.objects import (
+     AbstractMemory,
+     CxlMemLink,
+     IntegrityMemLink,
++    IntegrityTreeMemLink,
+     MacStoreLink,
+     MemCtrl,
+ )
+@@ -108,6 +109,11 @@ class TwoTierMemory(AbstractMemorySystem):
+         inmem_ecc_cas_latency: str = "0ns",
+         inmem_ecc_pad_interval: str = "0ns",
+         inmem_ecc_pad_depth: int = 4,
++        tree_enable: bool = False,
++        tree_ctr_per_line: int = 8,
++        tree_arity: int = 8,
++        tree_cache_bytes: str = "64KiB",
++        tree_miss_latency: str = "40ns",
+     ) -> None:
+         super().__init__()
+         if mac_store_enable and integrity_mac_enable:
+@@ -140,6 +146,18 @@ class TwoTierMemory(AbstractMemorySystem):
+         self._inmem_mac_interval = inmem_mac_interval
+         self._inmem_mac_verify_blocking = inmem_mac_verify_blocking
+         self._inmem_pad_blocks_per_write = inmem_pad_blocks_per_write
++        if tree_enable and (
++            integrity_mac_enable or mac_store_enable or inmem_host_crypto
++        ):
++            raise ValueError(
++                "tree_enable (counter tree) is an alternative to "
++                "integrity_mac_enable, mac_store_enable and inmem_host_crypto"
++            )
++        self._tree_enable = tree_enable
++        self._tree_ctr_per_line = tree_ctr_per_line
++        self._tree_arity = tree_arity
++        self._tree_cache_bytes = tree_cache_bytes
++        self._tree_miss_latency = tree_miss_latency
+         self._integrity_mac_enable = integrity_mac_enable
+         self._integrity_mac_line_bytes = integrity_mac_line_bytes
+         self._integrity_mac_bytes_per_line = integrity_mac_bytes_per_line
+@@ -167,6 +185,8 @@ class TwoTierMemory(AbstractMemorySystem):
+         object.__setattr__(self, "node0_high_integrity_links", [])
+         object.__setattr__(self, "node1_integrity_links", [])
+         object.__setattr__(self, "node1_mac_store_links", [])
++        object.__setattr__(self, "node0_tree", None)
++        object.__setattr__(self, "node1_tree", None)
+ 
+         self.node0_low_ctrls = self._create_channel_group(
+             num_channels=self._node0_channels,
+@@ -374,6 +394,50 @@ class TwoTierMemory(AbstractMemorySystem):
+         object.__setattr__(self, "node1_mac_store_links", links)
+         self.add_child("node1_mac_store_links", links)
+ 
++    def _configure_trees(self) -> None:
++        """Counter-tree freshness (EVALUATION_PLAN B4/B6), one tree per node.
++
++        Each tree protects its whole node; its metadata lives in a hidden
++        region at the top of that node (CXL metadata in CXL memory).
++        """
++        if not self._tree_enable or self.node0_tree is not None:
++            return
++        n0 = self._node0_channels
++        node0_top = int(self.node0_ranges[1].end)
++        t0 = IntegrityTreeMemLink(
++            port_ranges=self.node0_channel_ranges,
++            ctr_per_line=self._tree_ctr_per_line,
++            arity=self._tree_arity,
++            protected_base=0,
++            protected_bytes=f"{node0_top}B",
++            meta_region_end=node0_top,
++            cache_bytes=self._tree_cache_bytes,
++            miss_latency=self._tree_miss_latency,
++        )
++        t0.mem_side_ports = [c.port for c in self.node0_low_ctrls] + [
++            c.port for c in self.node0_high_ctrls
++        ]
++        n1_start = int(self.node1_ranges[0].start)
++        n1_size = int(self.node1_ranges[0].size())
++        t1 = IntegrityTreeMemLink(
++            port_ranges=self.node1_channel_ranges,
++            ctr_per_line=self._tree_ctr_per_line,
++            arity=self._tree_arity,
++            protected_base=n1_start,
++            protected_bytes=f"{n1_size}B",
++            meta_region_end=n1_start + n1_size,
++            cache_bytes=self._tree_cache_bytes,
++            miss_latency=self._tree_miss_latency,
++        )
++        t1.mem_side_ports = [
++            self.slow_cxl_link.cpu_side_ports[i]
++            for i in range(self._node1_channels)
++        ]
++        object.__setattr__(self, "node0_tree", t0)
++        object.__setattr__(self, "node1_tree", t1)
++        self.add_child("node0_tree", t0)
++        self.add_child("node1_tree", t1)
++
+     def _node1_ingress_port(self, channel: int) -> Port:
+         if self._node1_host_links_enabled():
+             return self.node1_mac_store_links[channel].cpu_side_port
+@@ -429,6 +493,15 @@ class TwoTierMemory(AbstractMemorySystem):
+ 
+     @overrides(AbstractMemorySystem)
+     def get_mem_ports(self) -> Sequence[Tuple[object, Port]]:
++        if self._tree_enable:
++            n0 = 2 * self._node0_channels
++            return [
++                (self.node0_channel_ranges[i], self.node0_tree.cpu_side_ports[i])
++                for i in range(n0)
++            ] + [
++                (self.node1_channel_ranges[i], self.node1_tree.cpu_side_ports[i])
++                for i in range(self._node1_channels)
++            ]
+         if self._integrity_mac_enable:
+             return (
+                 [
+@@ -525,3 +598,4 @@ class TwoTierMemory(AbstractMemorySystem):
+         self._configure_slow_cxl_link()
+         self._configure_integrity_links()
+         self._configure_mac_store_links()
++        self._configure_trees()

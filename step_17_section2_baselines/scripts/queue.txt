@@ -1,0 +1,16 @@
+# Step 17 gem5 queue: "<gapbs_kernel> <variant>", processed top to bottom; finished points are skipped.
+# Priority: reproducibility check, B3 sensitivity, then BC/PR coverage of B0/B1/B2/InMem for Fig 4.
+pr_spmv baseline
+pr_spmv tdx_ci_v10
+bc baseline
+bc aes
+bc inmem
+bc aes_mac
+pr baseline
+pr aes
+pr inmem
+pr aes_mac
+bc inmem_low
+pr inmem_low
+bc tdx_ci_v10
+pr tdx_ci_v10

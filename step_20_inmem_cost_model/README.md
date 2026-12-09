@@ -34,6 +34,8 @@ git submodule update --init gem5                     # gem5 at be8d007
 git -C gem5 apply ../step_20_inmem_cost_model/patches/0001-inmem-cost-model.patch
 # optional, no effect on results; checkpoint restore ~17 GB -> ~3 GB RSS:
 git -C gem5 apply ../step_20_inmem_cost_model/patches/0002-optional-zero-page-checkpoint-restore.patch
+# optional, only for the simulated-tree variants (tree_*, Steps 19/21); apply after 0001 and 0002:
+git -C gem5 apply ../step_20_inmem_cost_model/patches/0003-integrity-tree-mem-link.patch
 cd gem5 && scons build/X86/gem5.opt -j4 && cd ..     # MESI_Three_Level X86 build, as before
 
 S=step_20_inmem_cost_model/scripts
@@ -53,7 +55,11 @@ $S/run_eval.sh run stream inmem_cost
 - Defaults match Steps 16–19: 1 core, O3 ROI, 20M warmup + 100M measured
   instructions, GAPBS scale 16, boot checkpoint
   `/home/ssw969/InMem/ckpt_nowarmup` (`BOOT_CKPT` to override). Benchmark
-  binaries are built statically into `prebuilt/` on first use.
+  binaries are built statically into `prebuilt/` on first use. The boot
+  checkpoint and the gem5 resources are ssw969's, read-only and readable by
+  the `lab` group; setup in the Step 21 README.
+- To reproduce the results in `results/` (Steps 17–21), use the Step 21
+  campaign: [`step_21_eval_rerun/README.md`](../step_21_eval_rerun/README.md).
 - Write-heavy first: `stream`, then the GAPBS kernels (read-dominated). The
   comparison the report needs is `inmem` vs `inmem_cost` (and `baseline`,
   `aes`, `aes_mac` for context); the other `inmem_cost_*` variants each turn
@@ -192,7 +198,7 @@ in 92 s with exit 0. **This is a wiring check, not a measurement.**
   reported asynchronously). The CAS cost shows up as write-drain bandwidth,
   not as ack latency.
 - Node0 (local DDR) keeps the old fixed AES in its controllers and has no
-  InMem costs (MODELING_PLAN.md L3).
+  InMem costs: InMem protects only the CXL node (modeling limitation L3).
 - gem5 x86 has no true no-fill writes (Step 19 README), so on GAPBS/STREAM
   MAC_old misses come only from store capacity.
 - No functional crypto: the model is timing only (the pad fix is checked
@@ -204,6 +210,7 @@ in 92 s with exit 0. **This is a wiring check, not a measurement.**
 |---|---|
 | `patches/0001-inmem-cost-model.patch` | gem5 changes: ECC-chip model in `DRAMInterface`, `MacStoreLink` (MAC_old store + host crypto), `TwoTierMemory` knobs |
 | `patches/0002-optional-zero-page-checkpoint-restore.patch` | optional `physical.cc` restore speed-up; no effect on results |
+| `patches/0003-integrity-tree-mem-link.patch` | simulated counter tree (`IntegrityTreeMemLink`, Steps 19/21); apply after 0001 + 0002 |
 | `scripts/x86_inmem_eval.py` | full-system config, all variants |
 | `scripts/run_eval.sh` | guarded runner: ROI checkpoint, one point |
 | `scripts/stream_roi.cc` | STREAM with ROI hypercalls |

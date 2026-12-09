@@ -1,0 +1,27 @@
+IPC of points measured both in this rerun (eval_patch binary, ROI checkpoint) and before.
+Step 19 points used the same method -> expect identical IPC for variants the patch does not change.
+Step 17 points were full runs from the boot checkpoint -> expect < 0.1 % (Step 19 validation).
+
+step_17_section2_baselines   bc       aes             old=0.162474 new=0.162387 rel_diff=-0.0535%
+step_17_section2_baselines   bc       aes_mac         old=0.158758 new=0.157928 rel_diff=-0.5228%
+step_17_section2_baselines   pr       aes_mac         old=0.300772 new=0.300587 rel_diff=-0.0615%
+step_17_section2_baselines   pr       aes             old=0.307423 new=0.307482 rel_diff=+0.0192%
+step_17_section2_baselines   bc       baseline        old=0.199155 new=0.198997 rel_diff=-0.0793%
+step_17_section2_baselines   pr       baseline        old=0.377335 new=0.377431 rel_diff=+0.0254%
+step_17_section2_baselines   pr_spmv  baseline        old=0.277392 new=0.277312 rel_diff=-0.0288%
+step_17_section2_baselines   bc       inmem           old=0.162457 new=0.162251 rel_diff=-0.1268%
+step_17_section2_baselines   pr       inmem           old=0.307421 new=0.307468 rel_diff=+0.0153%
+step_17_section2_baselines   pr_spmv  tdx_ci_v10      old=0.210342 new=0.210395 rel_diff=+0.0252%
+step_19_mac_store            stream   aes             old=0.121310 new=0.121310 rel_diff=+0.0000%
+step_19_mac_store            bc       baseline        old=0.198997 new=0.198997 rel_diff=+0.0000%
+step_19_mac_store            pr_spmv  baseline        old=0.277312 new=0.277312 rel_diff=+0.0000%
+step_19_mac_store            stream   baseline        old=0.155194 new=0.155194 rel_diff=+0.0000%
+step_19_mac_store            stream   inmem_mac0      old=0.118941 new=0.118941 rel_diff=+0.0000%
+step_19_mac_store            stream   inmem_mac128k   old=0.119082 new=0.119082 rel_diff=+0.0000%
+step_19_mac_store            stream   inmem_mac1m     old=0.121318 new=0.121318 rel_diff=+0.0000%
+step_19_mac_store            stream   inmem_mac256k   old=0.120871 new=0.120871 rel_diff=+0.0000%
+step_19_mac_store            stream   inmem           old=0.121318 new=0.121318 rel_diff=+0.0000%
+step_19_mac_store            bc       tree_b4         old=0.142252 new=0.142252 rel_diff=+0.0000%
+step_19_mac_store            stream   tree_b4_m80     old=0.115044 new=0.115044 rel_diff=+0.0000%
+step_19_mac_store            stream   tree_b4         old=0.118484 new=0.118484 rel_diff=+0.0000%
+step_19_mac_store            stream   tree_b6         old=0.121078 new=0.121078 rel_diff=+0.0000%

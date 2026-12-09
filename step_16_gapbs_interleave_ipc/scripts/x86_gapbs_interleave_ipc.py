@@ -76,6 +76,15 @@ VARIANTS = {
         "l3_size": "1792KiB",
         "l3_assoc": 14,
     },
+    # EVALUATION_PLAN.md B3 (TDX/Synergy-style C+I: MAC in ECC bits, no extra
+    # request, no extra CXL slot). With 0 ns verify latency B3 is identical to
+    # "aes"; this variant is the +10 ns MAC-verify sensitivity point (40+10 ns).
+    # Added by step_17_section2_baselines.
+    "tdx_ci_v10": {
+        "aes_latency": "50ns",
+        "integrity_mac_enable": False,
+        "cxl_extra_data_slots": 0,
+    },
 }
 
 

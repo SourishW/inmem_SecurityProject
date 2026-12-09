@@ -165,7 +165,8 @@ VARIANTS["inmem_cost_v0"] = dict(_INMEM_COST, inmem_mac_verify_blocking=False)
 VARIANTS["inmem_cost_ctr"] = dict(_INMEM_COST, inmem_aes_counter_mode=True)
 VARIANTS["inmem_cost_pad05"] = dict(_INMEM_COST, inmem_ecc_pad_interval="7.264ns")
 VARIANTS["inmem_cost_pad025"] = dict(_INMEM_COST, inmem_ecc_pad_interval="14.528ns")
-for _name, _bytes in (("inmem_cost_mac0", 0), ("inmem_cost_mac256k", 256 << 10)):
+for _name, _bytes in (("inmem_cost_mac0", 0), ("inmem_cost_mac128k", 128 << 10),
+                      ("inmem_cost_mac256k", 256 << 10), ("inmem_cost_mac1m", 1 << 20)):
     _v = dict(_INMEM_COST, mac_store_enable=True, mac_store_bytes=_bytes,
               mac_store_fetch_bytes=64)
     del _v["l3_size"], _v["l3_assoc"]  # separate store: full L3

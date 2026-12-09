@@ -1,0 +1,3 @@
+# Points to run FROM ROI checkpoints after validation: "<gapbs_kernel> <variant>", top to bottom.
+# Outputs go to artifacts/runs_roickpt/ (kept apart from the figure inputs in artifacts/runs/ until validated).
+# Intentionally empty for now: add ShieldCXL / Toleo / sweep points here once the validation looks good.

@@ -1,0 +1,63 @@
+# Step 21 jobs, launched in this order ("ckpt <kernel>" | "<s20|s19> <kernel> <variant>"); pr points wait for ckpt pr.
+# ROI checkpoints. bc / pr_spmv / stream reuse Step 19's (linked) when present, else they are saved here.
+ckpt bc
+ckpt pr_spmv
+ckpt stream
+ckpt pr
+# first: one of each new kind, so problems show early
+s20 stream inmem_cost
+s19 stream tree_b4
+s20 bc inmem_cost_mac256k
+s20 bc baseline
+s20 bc aes
+s20 bc aes_mac
+s20 bc tdx_ci_v10
+s20 bc inmem
+s20 bc inmem_low
+s20 bc inmem_cost
+s20 pr_spmv baseline
+s20 pr_spmv aes
+s20 pr_spmv aes_mac
+s20 pr_spmv tdx_ci_v10
+s20 pr_spmv inmem
+s20 pr_spmv inmem_low
+s20 pr_spmv inmem_cost
+s20 pr_spmv inmem_cost_mac256k
+s20 stream baseline
+s20 stream aes
+s20 stream inmem
+s20 stream inmem_mac0
+s20 stream inmem_mac128k
+s20 stream inmem_mac256k
+s20 stream inmem_mac1m
+s20 stream inmem_cost_mac0
+s20 stream inmem_cost_mac128k
+s20 stream inmem_cost_mac256k
+s20 stream inmem_cost_mac1m
+s19 stream tree_b6
+s19 stream tree_b4_m80
+s19 bc tree_b4
+s20 pr baseline
+s20 pr aes
+s20 pr aes_mac
+s20 pr tdx_ci_v10
+s20 pr inmem
+s20 pr inmem_low
+s20 pr inmem_cost
+s20 pr inmem_cost_mac256k
+s20 stream inmem_low
+# added 2026-12-02: simulated B4 on the remaining GAPBS kernels (check of the recalibrated tree model)
+s19 pr tree_b4
+s19 pr_spmv tree_b4
+# added 2026-12-02: trees with a 10 ns MAC check on all reads (B4 and Morphable-shaped B6), and plain B6 on GAPBS
+s19 bc tree_b4_mac
+s19 stream tree_b6_mac
+s19 pr tree_b4_mac
+s19 pr_spmv tree_b4_mac
+s19 stream tree_b4_mac
+s19 bc tree_b6_mac
+s19 pr tree_b6_mac
+s19 pr_spmv tree_b6_mac
+s19 bc tree_b6
+s19 pr tree_b6
+s19 pr_spmv tree_b6
