@@ -119,6 +119,16 @@ this step's data and draws the old-vs-new model figure. It writes to `artifacts/
 results into `results/` as above. Tested from a clean export of the repository on the existing run data: every
 CSV, MD and JSON in `results/` was reproduced exactly (PDFs differ only in their creation date).
 
+### 6. Comparison with published numbers
+
+```sh
+tools/venv/bin/python -I step_21_eval_rerun/scripts/compare_published.py   # writes results/validation/ directly
+```
+
+Reads only tracked files: `scripts/published_numbers.csv` (published numbers entered by hand, each with its paper
+section or figure, the exact quote and any conversion) and the tables in `results/`. Run it after step 5 has updated
+`results/`. The papers are not in the repository; the citations are listed in `results/README.md`.
+
 ## Outputs
 
 | Directory (`results/`, generated in `artifacts/figures/`) | Content |
@@ -128,6 +138,7 @@ CSV, MD and JSON in `results/` was reproduced exactly (PDFs differ only in their
 | `inmem_cost_model/inmem_old_vs_new_model.*` | **Old InMem model vs eval_patch cost model.** (a) MAC_old in the LLC; (b) dedicated store; (c) what the new model charges, measured in the same runs |
 | `inmem_cost_model/rerun_vs_old.txt` | IPC of the rerun vs the deleted Step 17 and Step 19 runs |
 | `step21_ipcs/` | Parsed stats of every point, and the IPCs of the deleted runs |
+| `validation/` | Our baseline overheads vs numbers published for the same schemes (`compare_published.py`, step 6) |
 
 ## Results
 
