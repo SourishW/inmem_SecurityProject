@@ -109,6 +109,13 @@ VARIANTS = {
     },
 }
 
+# Step 22 (correlation with published models): B1 / B2 at the AES latencies of the
+# published simulators (SecDDR 40 cyc @ 3.2 GHz = 12.5 ns, Toleo 40 cyc @ 2.25 GHz
+# = 17.8 ns) plus 25 ns, to test the linear latency rule between 0, 40 and 50 ns.
+for _ns in ("12.5", "17.8", "25"):
+    VARIANTS["aes_" + _ns.replace(".", "p")] = dict(VARIANTS["aes"], aes_latency=_ns + "ns")
+VARIANTS["aes_mac_17p8"] = dict(VARIANTS["aes_mac"], aes_latency="17.8ns")
+
 # MODELING_PLAN.md L2 (step_19_mac_store): InMem with a finite host-side
 # MAC_old store (MacStoreLink, one per CXL channel).
 # Full L3 like "inmem"; the store is separate. A write whose MAC_old is not

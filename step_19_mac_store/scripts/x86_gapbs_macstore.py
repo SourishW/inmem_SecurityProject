@@ -119,6 +119,10 @@ VARIANTS["tree_b4_m80"] = dict(VARIANTS["tree_b4"], tree_miss_latency="80ns")
 # controller. Applies to data on both nodes (the tree protects both) and to metadata nodes (their embedded MAC).
 VARIANTS["tree_b4_mac"] = dict(VARIANTS["tree_b4"], aes_latency="50ns")
 VARIANTS["tree_b6_mac"] = dict(VARIANTS["tree_b6"], aes_latency="50ns")
+# Step 22 (correlation with published models): trees at SecDDR's AES latency (40 cyc @ 3.2 GHz = 12.5 ns); the
+# pad after a counter miss uses the same engine, so tree_miss_latency follows it.
+VARIANTS["tree_b4_a12p5"] = dict(VARIANTS["tree_b4"], aes_latency="12.5ns", tree_miss_latency="12.5ns")
+VARIANTS["tree_b6_a12p5"] = dict(VARIANTS["tree_b6"], aes_latency="12.5ns", tree_miss_latency="12.5ns")
 
 # MODELING_PLAN.md L2 (step_19_mac_store): InMem with a finite host-side
 # MAC_old store (MacStoreLink, one per CXL channel; needs build/X86_MAC).

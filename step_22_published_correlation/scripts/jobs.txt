@@ -1,0 +1,26 @@
+# Step 22 gem5 points (run by step_21_eval_rerun/scripts/campaign.sh with JOBS= / STATUS= pointing here; same
+# system, checkpoints and guards as Step 21; outputs in step_21_eval_rerun/artifacts/runs/<variant>_<kernel>).
+# 1) B1 at the published simulators' AES latencies + 25 ns: tests the linear latency rule (with 0/40/50 ns).
+s20 bc aes_12p5
+s20 pr aes_12p5
+s20 pr_spmv aes_12p5
+s20 stream aes_12p5
+s20 bc aes_17p8
+s20 pr aes_17p8
+s20 pr_spmv aes_17p8
+s20 stream aes_17p8
+s20 bc aes_25
+s20 pr aes_25
+s20 pr_spmv aes_25
+s20 stream aes_25
+# 2) B2 (C + separate MAC) at Toleo's AES latency (P05)
+s20 bc aes_mac_17p8
+s20 pr aes_mac_17p8
+s20 pr_spmv aes_mac_17p8
+# 3) simulated trees at SecDDR's AES latency (P08-P13)
+s19 bc tree_b4_a12p5
+s19 pr tree_b4_a12p5
+s19 pr_spmv tree_b4_a12p5
+s19 bc tree_b6_a12p5
+s19 pr tree_b6_a12p5
+s19 pr_spmv tree_b6_a12p5
